@@ -10050,6 +10050,17 @@
         window.utils.onPhoneLinkStatus(() => { refreshPhoneLinkStatusUI(); });
       }
     } catch (e) { /* ignore */ }
+    // 锁屏中通过快捷方式/再次启动请求打开设置：把遮罩界面切到设置页（同一正常模式进程，数据一致）
+    try {
+      if (window.utils && window.utils.onFocusSettingsPage) {
+        window.utils.onFocusSettingsPage(() => {
+          try { if (!document.body.classList.contains('agent-open') && typeof toggleAgent === 'function') toggleAgent(); } catch (e) { /* ignore */ }
+          try { switchAgentPage('settings'); } catch (e) { /* ignore */ }
+          try { if (typeof refreshPhoneLinkStatusUI === 'function') refreshPhoneLinkStatusUI(); } catch (e) { /* ignore */ }
+          try { if (typeof refreshLockWallpaperHint === 'function') refreshLockWallpaperHint(); } catch (e) { /* ignore */ }
+        });
+      }
+    } catch (e) { /* ignore */ }
 
     // ---- 数据备份 / 导入 ----
     async function exportAllData() {

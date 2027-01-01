@@ -54,21 +54,24 @@ app.commandLine.appendSwitch('disk-cache-size', String(400 * 1024 * 1024));
 app.commandLine.appendSwitch('renderer-process-limit', '4');
 
 const args = process.argv.slice(1);
-// 设置与锁屏预览模式：独立普通窗口打开设置页（收起面板即可预览锁屏外观），不执行真实锁定/看门狗/自启，可与后台生产实例并存
-const isSettingsMode = args.includes('--settings') || args.includes('--preview');
+// --settings / --preview：请求打开「设置」窗口。设置页始终运行在正常模式的主进程里（与锁屏/手机联动/自动同步共用同一份运行数据），
+// 不再是独立的“测试模式”进程：已有正常实例时交给该实例打开设置窗口；没有实例时本进程按正常模式启动后再打开设置窗口。
+const wantsSettingsWindow = args.includes('--settings') || args.includes('--preview');
 const isQuickStart = args.includes('--quick-start') || args.includes('--quick');
 let quickModeActive = isQuickStart; // 快速模式标识：本次会话（含 second-instance 触发的快速锁屏）是否处于快速模式
 const isAutoStart = args.includes('--autostart');   // 由自启动注册表项注入：用于延迟/静默待命
 const AUTO_START_DELAY_MS = 5000;                   // 开机自启动延迟：避开开机资源争抢
+// 开发/自动化测试用：FOCUSLOCKER_NO_SYSTEM_HOOKS=1 时跳过系统级副作用（写自启动注册表/计划任务、看门狗、退出时清理计划任务），
+// 避免开发实例覆盖已安装版本的自启与守护配置；正式运行不会设置该变量。
+const NO_SYSTEM_HOOKS = process.env.FOCUSLOCKER_NO_SYSTEM_HOOKS === '1';
 
-// 单实例锁：已有实例运行时直接退出，避免多实例并发读写同一会话数据库导致登录态丢失
+// 单实例锁：已有实例运行时直接退出，避免多实例并发读写同一会话数据库导致登录态丢失（设置窗口也复用运行中的正常实例）
 try {
-  // 设置与预览模式不占用单实例锁：后台生产实例运行时也能独立打开设置窗口（该模式不读写网站会话库）
-  const gotLock = isSettingsMode ? true : app.requestSingleInstanceLock();
+  const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
     logToFile('WARN', '检测到已有实例运行，退出当前实例');
     app.exit(0);
-  } else if (gotLock) {
+  } else {
     app.on('second-instance', (event, argv) => {
       try {
         // 快速模式请求：由已运行实例直接执行快速锁屏（保持单实例，避免 cookie 库并发写冲突）
@@ -85,9 +88,18 @@ try {
           }, 500);
           return;
         }
+        // 设置窗口请求：由运行中的正常实例打开设置窗口（同一进程、同一份数据）
+        if (argv.includes('--settings') || argv.includes('--preview')) {
+          logToFile('INFO', 'second-instance 收到打开设置窗口请求');
+          openSettingsWindow();
+          return;
+        }
         if (overlayWin && !overlayWin.isDestroyed()) {
           overlayWin.show();
           overlayWin.focus();
+        } else {
+          // 无锁屏遮罩时再次启动 → 打开设置窗口
+          openSettingsWindow();
         }
       } catch (e) {
         logToFile('WARN', 'second-instance 处理异常', e.message);
@@ -98,7 +110,8 @@ try {
   logToFile('WARN', '单实例锁异常，继续启动', e.message);
 }
 
-let overlayWin = null;
+let overlayWin = null;   // 锁屏遮罩窗口（仅锁屏/快速模式时存在）
+let settingsWin = null;  // 设置窗口（正常模式进程内的独立普通窗口，与遮罩共用数据）
 let musicPopupWin = null;
 let killTimer = null, checkTimer = null, topTimer = null, silenceTimer = null;
 let originalNotificationSoundValue = null;
@@ -112,11 +125,26 @@ let instantModeEnabled = true; // 允许启用即时模式（config.js 参数）
 let forceAlwaysOnTop = true;
 // 原生保存/打开对话框若处于普通层级，会被 screen-saver 级的锁屏 overlay 压在下方导致看不见、无法交互。
 // 这两个封装在显示对话框前临时取消 overlay 置顶，关闭后按 forceAlwaysOnTop 恢复原置顶策略，确保对话框可见。
-async function showSaveDialogAboveOverlay(options) {
-  return withOverlayLowered(() => dialog.showSaveDialog(overlayWin && !overlayWin.isDestroyed() ? overlayWin : null, options));
+async function showSaveDialogAboveOverlay(options, parentWin) {
+  return withOverlayLowered(() => dialog.showSaveDialog(pickDialogParent(parentWin), options));
 }
-async function showOpenDialogAboveOverlay(options) {
-  return withOverlayLowered(() => dialog.showOpenDialog(overlayWin && !overlayWin.isDestroyed() ? overlayWin : null, options));
+async function showOpenDialogAboveOverlay(options, parentWin) {
+  return withOverlayLowered(() => dialog.showOpenDialog(pickDialogParent(parentWin), options));
+}
+/** 对话框父窗口：优先调用方窗口（设置窗口/遮罩），否则退回当前存在的 UI 窗口。 */
+function pickDialogParent(preferred) {
+  if (preferred && !preferred.isDestroyed()) return preferred;
+  if (overlayWin && !overlayWin.isDestroyed()) return overlayWin;
+  if (settingsWin && !settingsWin.isDestroyed()) return settingsWin;
+  return null;
+}
+/** 发起 IPC 调用的窗口（设置窗口或锁屏遮罩）；都没有时返回 null。 */
+function senderWindow(event) {
+  try {
+    const w = event && event.sender ? BrowserWindow.fromWebContents(event.sender) : null;
+    if (w && !w.isDestroyed()) return w;
+  } catch (e) { /* ignore */ }
+  return pickDialogParent(null);
 }
 async function withOverlayLowered(fn) {
   let needRestore = false;
@@ -229,6 +257,7 @@ let lastAutoSyncResult = null; // { at, trigger, ok, lines[] }
 const LOCK_PREVIEW_SECONDS = 15;
 let lockPreviewActive = false;
 let lockPreviewTimer = null;
+let lockPreviewWin = null;
 
 let timeRanges = [];
 let userScripts = [];
@@ -869,6 +898,7 @@ function removeAutoLaunch() {
     .then(() => true).catch(() => false);
 }
 function applyAutoLaunch() {
+  if (NO_SYSTEM_HOOKS) { logToFile('INFO', '跳过自启动配置（FOCUSLOCKER_NO_SYSTEM_HOOKS=1）'); return; }
   logToFile('INFO', '应用自启配置', { autoLaunchEnabled });
   return autoLaunchEnabled ? setupAutoLaunch() : removeAutoLaunch();
 }
@@ -912,7 +942,7 @@ function queryScheduledTask(taskName) {
 // 主进程被 taskkill /f 强杀时，Job Object 连坐销毁的只是 job 内进程，guard.ps1 得以存活，
 // 实现秒级重启。任务每分钟触发一次，VBS 幂等检查保证 guard 被反杀后能重新拉起。
 function startWatchdogProc() {
-  if (isSettingsMode || !guardEnabled || watchdogProc) return;
+  if (NO_SYSTEM_HOOKS || !guardEnabled || watchdogProc) return;
   const exePath = app.getPath('exe');
   const restartArgs = args.filter(a => a !== '--settings' && a !== '--preview').join(' ');
   const script = path.join(baseDir, 'guard-proc.vbs');
@@ -936,7 +966,7 @@ function startWatchdogProc() {
 
 // 按配置模式启动看门狗
 async function startWatchdog() {
-  if (isSettingsMode || !guardEnabled) return;
+  if (NO_SYSTEM_HOOKS || !guardEnabled) return;
   if (guardMode === 'proc') {
     startWatchdogProc();
   } else {
@@ -946,7 +976,7 @@ async function startWatchdog() {
 
 // 定期校验看门狗：task 模式检查任务存在；proc 模式检查守护任务并幂等触发（VBS 自行判断 guard 是否存活）
 async function ensureWatchdog() {
-  if (isSettingsMode || !guardEnabled) return;
+  if (NO_SYSTEM_HOOKS || !guardEnabled) return;
   if (guardMode === 'proc') {
     const ok = await queryScheduledTask(GUARD_PROC_TASK_NAME);
     if (!ok) {
@@ -1088,7 +1118,7 @@ function getCurrentRangeEnd() {
   return 0;
 }
 function isInLockTime() {
-  if (isSettingsMode || emergencyExited || isEmergencyBreak) return false;
+  if (emergencyExited || isEmergencyBreak) return false;
   if (phoneForcedLock) return true; // 手机端锁定联动：电脑跟随进入遮罩
   const now = Date.now();
   if (emergencyExemptUntil > now) return false; // 紧急退出豁免：本锁屏时段不再自动锁屏
@@ -2865,7 +2895,6 @@ function toggleSiteLock() {
 }
 
 function switchSite(targetId) {
-  if (isSettingsMode) return; // 设置与预览模式不创建网站视图（不触碰会话数据库）
   if (siteLockActive) return; // 网站锁定中：禁止切换
   if (targetId === visibleSiteId) return;
   const current = siteList.find(s => s.id === visibleSiteId);
@@ -3005,10 +3034,19 @@ function phoneLinkStatusPayload() {
   if (!phoneLink) return null;
   return Object.assign({}, phoneLink.getSnapshot(), { autoSyncLast: lastAutoSyncResult });
 }
+/** 当前存在的前台 UI 窗口（锁屏遮罩与设置窗口可同时存在）。 */
+function uiWindows() {
+  const out = [];
+  for (const w of [overlayWin, settingsWin]) {
+    if (w && !w.isDestroyed()) out.push(w);
+  }
+  return out;
+}
 function broadcastPhoneLinkStatus() {
   try {
-    if (overlayWin && !overlayWin.isDestroyed()) {
-      overlayWin.webContents.send('phone-link-status', phoneLinkStatusPayload());
+    const payload = phoneLinkStatusPayload();
+    for (const w of uiWindows()) {
+      try { w.webContents.send('phone-link-status', payload); } catch (e) { /* ignore */ }
     }
   } catch (e) { /* ignore */ }
 }
@@ -3029,7 +3067,7 @@ function initPhoneLink() {
           locked: !!locked,
           phoneLockedByPc,
           phoneStatus: st
-        }) && !isSettingsMode);
+        }));
         if (want !== phoneForcedLock) {
           phoneForcedLock = want;
           logToFile('INFO', '手机联动：手机锁定状态变化 → phoneForcedLock=' + want, {
@@ -3204,7 +3242,9 @@ function getLockWallpaperPayload() {
 function broadcastLockWallpaper() {
   try {
     const wp = getLockWallpaperPayload();
-    if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('lock-wallpaper-changed', wp);
+    for (const w of uiWindows()) {
+      try { w.webContents.send('lock-wallpaper-changed', wp); } catch (e) { /* ignore */ }
+    }
   } catch (e) { /* ignore */ }
 }
 function wallpaperTypeLabel(applied) {
@@ -3395,12 +3435,11 @@ function getSiteStatsData() {
   return result;
 }
 function toggleAlwaysOnTop() {
-  if (!isSettingsMode) return;
+  // 仅对真实锁屏遮罩生效（设置窗口不参与置顶切换）
+  if (!overlayWin || overlayWin.isDestroyed()) return;
   forceAlwaysOnTop = !forceAlwaysOnTop;
-  if (overlayWin && !overlayWin.isDestroyed()) {
-    overlayWin.setAlwaysOnTop(forceAlwaysOnTop, 'screen-saver');
-    overlayWin.webContents.send('always-on-top-changed', forceAlwaysOnTop);
-  }
+  overlayWin.setAlwaysOnTop(forceAlwaysOnTop, 'screen-saver');
+  overlayWin.webContents.send('always-on-top-changed', forceAlwaysOnTop);
 }
 
 // 「查看验证码」：临时关闭/恢复强制置顶（供渲染端一键调用）
@@ -3578,84 +3617,114 @@ async function createOverlay() {
   }
 }
 
-// ========== 设置页「预览锁屏」：进入 15 秒全屏预览后自动退出回到设置页 ==========
+// ========== 设置页「预览锁屏」：设置窗口进入 15 秒全屏预览后自动退出回到设置页 ==========
 function stopLockPreview() {
   if (lockPreviewTimer) { clearTimeout(lockPreviewTimer); lockPreviewTimer = null; }
   if (!lockPreviewActive) return;
   lockPreviewActive = false;
-  if (isSettingsMode && overlayWin && !overlayWin.isDestroyed()) {
-    try { overlayWin.setFullScreen(false); } catch (e) {}
-    try { overlayWin.setAlwaysOnTop(false); } catch (e) {}
-    try { overlayWin.show(); overlayWin.focus(); } catch (e) {}
-    try { overlayWin.webContents.send('lock-preview-state', { active: false, seconds: 0 }); } catch (e) {}
+  const win = (lockPreviewWin && !lockPreviewWin.isDestroyed()) ? lockPreviewWin : (settingsWin && !settingsWin.isDestroyed() ? settingsWin : null);
+  lockPreviewWin = null;
+  if (win) {
+    try { win.setFullScreen(false); } catch (e) {}
+    try { win.setAlwaysOnTop(false); } catch (e) {}
+    try { win.show(); win.focus(); } catch (e) {}
+    try { win.webContents.send('lock-preview-state', { active: false, seconds: 0 }); } catch (e) {}
   }
   logToFile('INFO', '锁屏预览结束，已返回设置页');
 }
 
-function startLockPreview(seconds) {
-  if (!isSettingsMode || !overlayWin || overlayWin.isDestroyed()) {
-    return { ok: false, error: '仅设置与预览模式可用' };
+function startLockPreview(event, seconds) {
+  let win = null;
+  try { win = event && event.sender ? BrowserWindow.fromWebContents(event.sender) : null; } catch (e) {}
+  if (!win || win.isDestroyed() || !settingsWin || settingsWin.isDestroyed() || win !== settingsWin) {
+    return { ok: false, error: '仅设置窗口可用' };
   }
   const sec = Math.max(3, Math.min(120, parseInt(seconds, 10) || LOCK_PREVIEW_SECONDS));
   if (lockPreviewActive) return { ok: true, already: true, seconds: sec };
   lockPreviewActive = true;
+  lockPreviewWin = win;
   try {
-    overlayWin.setAlwaysOnTop(true, 'screen-saver');
-    overlayWin.setFullScreen(true);
-    overlayWin.focus();
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.setFullScreen(true);
+    win.focus();
   } catch (e) { /* 全屏失败时仍在窗口内切换为预览界面 */ }
-  try { overlayWin.webContents.send('lock-preview-state', { active: true, seconds: sec }); } catch (e) {}
+  try { win.webContents.send('lock-preview-state', { active: true, seconds: sec }); } catch (e) {}
   lockPreviewTimer = setTimeout(() => { lockPreviewTimer = null; stopLockPreview(); }, sec * 1000);
   logToFile('INFO', '进入锁屏预览（' + sec + ' 秒后自动返回设置页）');
   return { ok: true, seconds: sec };
 }
 
-// ========== 设置与锁屏预览窗口（--settings / --preview，独立启动） ==========
-function createSettingsWindow() {
-  if (overlayWin && !overlayWin.isDestroyed()) { overlayWin.show(); overlayWin.focus(); return; }
-  const win = new BrowserWindow({
-    width: 1180,
-    height: 820,
-    minWidth: 900,
-    minHeight: 620,
-    title: 'FocusLocker · 设置',
-    backgroundColor: '#0b0e17',
-    show: false,
-    autoHideMenuBar: true,
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true,
-      webSecurity: false,
-      preload: path.join(__dirname, 'preload.js')
+// ========== 设置窗口（正常模式主进程内的独立普通窗口；与锁屏/手机联动/自动同步共用同一份数据） ==========
+function openSettingsWindow() {
+  try {
+    // 正在锁屏：直接把遮罩界面切到设置页（同一进程同一份数据，不另开窗口压在遮罩下）
+    if (overlayWin && !overlayWin.isDestroyed()) {
+      try { overlayWin.show(); overlayWin.focus(); } catch (e) {}
+      const sendFocus = () => { try { if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('focus-settings-page'); } catch (e) {} };
+      try {
+        if (overlayWin.webContents.isLoading()) {
+          // 遮罩刚创建、渲染层尚未注册监听：等页面加载完成后再发
+          overlayWin.webContents.once('did-finish-load', () => setTimeout(sendFocus, 350));
+        } else {
+          setTimeout(sendFocus, 120);
+        }
+      } catch (e) { sendFocus(); }
+      logToFile('INFO', '锁屏中收到设置窗口请求：已让遮罩切换到设置页');
+      return;
     }
-  });
-  overlayWin = win; // 复用既有 IPC 对 overlayWin 的引用（对话框/状态推送/通知等）
-  win.setMenuBarVisibility(false);
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  win.once('ready-to-show', () => { try { win.show(); win.focus(); } catch (e) {} });
-  win.webContents.on('will-navigate', (event, url) => {
-    event.preventDefault();
-    win.webContents.send('external-link-blocked', url);
-  });
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    win.webContents.send('external-link-blocked', url);
-    return { action: 'deny' };
-  });
-  // Esc：预览中 → 提前结束预览回到设置页；设置页中 → 关闭窗口（真实锁屏遮罩不挂此逻辑）
-  win.webContents.on('before-input-event', (event, input) => {
-    if (input.key === 'Escape' && input.type === 'keyDown' && !input.alt && !input.control && !input.shift && !input.meta) {
+    if (settingsWin && !settingsWin.isDestroyed()) {
+      try { settingsWin.show(); settingsWin.focus(); } catch (e) {}
+      return;
+    }
+    const win = new BrowserWindow({
+      width: 1180,
+      height: 820,
+      minWidth: 900,
+      minHeight: 620,
+      title: 'FocusLocker · 设置',
+      backgroundColor: '#0b0e17',
+      show: false,
+      autoHideMenuBar: true,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        webSecurity: false,
+        preload: path.join(__dirname, 'preload.js')
+      }
+    });
+    settingsWin = win;
+    win.setMenuBarVisibility(false);
+    win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+    win.once('ready-to-show', () => { try { win.show(); win.focus(); } catch (e) {} });
+    win.webContents.on('will-navigate', (event, url) => {
       event.preventDefault();
-      if (lockPreviewActive) { stopLockPreview(); return; }
-      try { win.close(); } catch (e) {}
-    }
-  });
-  win.on('closed', () => {
-    if (lockPreviewTimer) { clearTimeout(lockPreviewTimer); lockPreviewTimer = null; }
-    lockPreviewActive = false;
-    if (overlayWin === win) overlayWin = null;
-    app.quit();
-  });
-  logToFile('INFO', '已打开独立设置页窗口（不执行真实锁定）');
+      win.webContents.send('external-link-blocked', url);
+    });
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      win.webContents.send('external-link-blocked', url);
+      return { action: 'deny' };
+    });
+    // Esc：预览中 → 提前结束预览回到设置页；设置页中 → 关闭设置窗口（后台正常实例继续运行）
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.key === 'Escape' && input.type === 'keyDown' && !input.alt && !input.control && !input.shift && !input.meta) {
+        event.preventDefault();
+        if (lockPreviewActive && lockPreviewWin === win) { stopLockPreview(); return; }
+        try { win.close(); } catch (e) {}
+      }
+    });
+    win.on('closed', () => {
+      if (lockPreviewWin === win) {
+        if (lockPreviewTimer) { clearTimeout(lockPreviewTimer); lockPreviewTimer = null; }
+        lockPreviewActive = false;
+        lockPreviewWin = null;
+      }
+      if (settingsWin === win) settingsWin = null;
+      logToFile('INFO', '设置窗口已关闭（正常模式后台继续运行）');
+    });
+    logToFile('INFO', '已打开设置窗口（正常模式进程，数据与锁屏/手机联动共用）');
+  } catch (e) {
+    logToFile('WARN', '打开设置窗口失败', (e && e.message) || String(e));
+  }
 }
 
 // ========== 清理遮罩 ==========
@@ -3910,7 +3979,6 @@ function relockOverlay() {
 }
 // 独立注册"重新锁定"全局快捷键：不依赖遮罩生命周期，即时退出（遮罩关闭）后仍可用
 function registerRelockShortcut() {
-  if (isSettingsMode) return; // 设置与预览窗口不注册全局快捷键，避免与后台生产实例抢占
   const sc = { ...DEFAULT_SHORTCUTS, ...((focusSettings.shortcuts) || {}) };
   const acc = sc.relock;
   if (!acc) return;
@@ -4012,11 +4080,14 @@ function notifyDailyTaskBlocking(progress) {
 }
 
 // ========== IPC ==========
-ipcMain.on('close-overlay', () => {
-  // 仅设置页/预览窗口可自行关闭（真实锁屏遮罩受 close 拦截与验证码保护）
-  if (overlayWin && isSettingsMode) overlayWin.close();
+ipcMain.on('close-overlay', (event) => {
+  // 仅设置窗口可自行关闭（真实锁屏遮罩受 close 拦截与验证码保护）
+  try {
+    const w = event && event.sender ? BrowserWindow.fromWebContents(event.sender) : null;
+    if (w && settingsWin && !settingsWin.isDestroyed() && w === settingsWin) w.close();
+  } catch (e) { /* ignore */ }
 });
-ipcMain.handle('start-lock-preview', async (event, seconds) => startLockPreview(seconds));
+ipcMain.handle('start-lock-preview', async (event, seconds) => startLockPreview(event, seconds));
 ipcMain.handle('stop-lock-preview', async () => { stopLockPreview(); return { ok: true }; });
 ipcMain.handle('get-auto-launch-status', async () => autoLaunchEnabled);
 ipcMain.handle('toggle-auto-launch', async () => {
@@ -4083,7 +4154,10 @@ ipcMain.handle('consume-verify-code', async () => {
   }
   return { ok: false, remaining: verifyCodeQuota };
 });
-ipcMain.handle('get-settings-mode', async () => isSettingsMode);
+ipcMain.handle('get-settings-mode', async (event) => {
+  try { return !!(settingsWin && !settingsWin.isDestroyed() && event && event.sender === settingsWin.webContents); }
+  catch (e) { return false; }
+});
 ipcMain.handle('get-instant-mode', async () => instantMode);
 ipcMain.handle('get-quick-start-mode', async () => isQuickStart || quickModeActive);
 
@@ -4212,15 +4286,16 @@ ipcMain.on('deepseek-abort', () => {
 });
 
 // 文件操作
-ipcMain.handle('open-file-dialog', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return null;
+ipcMain.handle('open-file-dialog', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return null;
   const result = await showOpenDialogAboveOverlay({
     properties: ['openFile', 'multiSelections'],
     filters: [
       { name: '支持的文件', extensions: ['txt','pdf','docx','xlsx','xls','csv','md','json','js','py','html','css','ts','c','cpp','java','go','rs','sql','yaml','yml','xml','log'] },
       { name: '所有文件', extensions: ['*'] }
     ]
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return null;
   return result.filePaths.length === 1 ? result.filePaths[0] : result.filePaths;
 });
@@ -4257,12 +4332,13 @@ ipcMain.handle('read-image-data-url', async (event, filePath) => {
 });
 
 ipcMain.handle('save-file', async (event, content, defaultName) => {
-  if (!overlayWin || overlayWin.isDestroyed()) return null;
+  const parent = senderWindow(event);
+  if (!parent) return null;
   const result = await showSaveDialogAboveOverlay({
     title: '保存文件',
     defaultPath: defaultName || 'output.txt',
     properties: ['createDirectory', 'showOverwriteConfirmation']
-  });
+  }, parent);
   if (result.canceled || !result.filePath) return null;
   fs.writeFileSync(result.filePath, content, 'utf-8');
   return { filePath: result.filePath, fileName: path.basename(result.filePath) };
@@ -4382,12 +4458,13 @@ ipcMain.handle('get-file-view-config', async () => {
   // 过滤掉历史配置里误加入的应用内部目录（扩展/用户样式/安装目录等），既不再扫描也不在界面展示
   return { filesDir: ensureFilesDir(), dirs: loadFileViewDirs().filter(d => !isInternalPath(d)) };
 });
-ipcMain.handle('pick-file-view-dirs', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return [];
+ipcMain.handle('pick-file-view-dirs', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return [];
   const result = await showOpenDialogAboveOverlay({
     title: '选择要查看的文件夹（可多选）',
     properties: ['openDirectory', 'multiSelections']
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return loadFileViewDirs();
   const picked = [];
   for (const fp of result.filePaths) {
@@ -4447,12 +4524,13 @@ ipcMain.handle('open-files-dir', async () => {
 });
 // 导出选中的文件：复制到用户选择的目录（重名自动加序号）
 ipcMain.handle('export-selected-files', async (event, filePaths) => {
-  if (!overlayWin || overlayWin.isDestroyed()) return { canceled: true };
+  const parent = senderWindow(event);
+  if (!parent) return { canceled: true };
   if (!Array.isArray(filePaths) || !filePaths.length) return { canceled: true };
   const result = await showOpenDialogAboveOverlay({
     title: '选择导出目标文件夹',
     properties: ['openDirectory', 'createDirectory']
-  });
+  }, parent);
   if (result.canceled || !result.filePaths.length) return { canceled: true };
   const dir = result.filePaths[0];
   let count = 0;
@@ -4469,8 +4547,9 @@ ipcMain.handle('export-selected-files', async (event, filePaths) => {
   return { canceled: false, count, dirName: path.basename(dir) };
 });
 // 上传文件到 files 目录（重名自动加序号），供新文件查看页合并旧文件系统的上传功能
-ipcMain.handle('import-files-to-files-dir', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return { canceled: true };
+ipcMain.handle('import-files-to-files-dir', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return { canceled: true };
   const result = await showOpenDialogAboveOverlay({
     title: '选择要上传的文件（可多选）',
     properties: ['openFile', 'multiSelections'],
@@ -4478,7 +4557,7 @@ ipcMain.handle('import-files-to-files-dir', async () => {
       { name: '支持的文件', extensions: FILE_VIEW_EXTS.map(e => e.replace(/^\./, '')) },
       { name: '所有文件', extensions: ['*'] }
     ]
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return { canceled: true };
   const filesDir = ensureFilesDir();
   const imported = [];
@@ -4559,8 +4638,9 @@ ipcMain.handle('delete-uploaded-file', async (event, filePath) => {
 });
 
 // 选择文件附加到对话（不复制到文件库），返回文件基本信息
-ipcMain.handle('pick-files-to-attach', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return { canceled: true };
+ipcMain.handle('pick-files-to-attach', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return { canceled: true };
   const result = await showOpenDialogAboveOverlay({
     title: '选择要附加到对话的文件（可多选）',
     properties: ['openFile', 'multiSelections'],
@@ -4568,7 +4648,7 @@ ipcMain.handle('pick-files-to-attach', async () => {
       { name: '支持的文件', extensions: FILE_VIEW_EXTS.map(e => e.replace(/^\./, '')) },
       { name: '所有文件', extensions: ['*'] }
     ]
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return { canceled: true };
   const files = [];
   for (const p of result.filePaths) {
@@ -4577,8 +4657,9 @@ ipcMain.handle('pick-files-to-attach', async () => {
   return { canceled: false, files };
 });
 
-ipcMain.handle('import-user-script-dialog', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return null;
+ipcMain.handle('import-user-script-dialog', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return null;
   const result = await showOpenDialogAboveOverlay({
     title: '导入用户脚本',
     properties: ['openFile'],
@@ -4586,7 +4667,7 @@ ipcMain.handle('import-user-script-dialog', async () => {
       { name: '用户脚本', extensions: ['js'] },
       { name: '所有文件', extensions: ['*'] }
     ]
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return null;
   try {
     const imported = importUserScript(baseDir, result.filePaths[0]);
@@ -4683,8 +4764,9 @@ async function reloadExtensions() {
 }
 
 // 像正常浏览器一样安装扩展：选择 .crx 文件
-ipcMain.handle('install-extension-dialog', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return null;
+ipcMain.handle('install-extension-dialog', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return null;
   const result = await showOpenDialogAboveOverlay({
     title: '安装 CRX 扩展',
     properties: ['openFile'],
@@ -4692,7 +4774,7 @@ ipcMain.handle('install-extension-dialog', async () => {
       { name: 'Chrome 扩展 (.crx)', extensions: ['crx'] },
       { name: '所有文件', extensions: ['*'] }
     ]
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return null;
   try {
     const installed = installExtensionFile(dataDir, result.filePaths[0]);
@@ -4704,12 +4786,13 @@ ipcMain.handle('install-extension-dialog', async () => {
 });
 
 // 像正常浏览器一样安装扩展：选择解压扩展文件夹（含 manifest.json）
-ipcMain.handle('install-extension-dir-dialog', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return null;
+ipcMain.handle('install-extension-dir-dialog', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return null;
   const result = await showOpenDialogAboveOverlay({
     title: '安装解压扩展文件夹',
     properties: ['openDirectory']
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return null;
   try {
     const installed = installExtensionDir(dataDir, result.filePaths[0]);
@@ -4721,8 +4804,9 @@ ipcMain.handle('install-extension-dir-dialog', async () => {
 });
 
 // 导入用户样式（.user.css，Stylus 风格），复制到用户数据目录 userstyles/
-ipcMain.handle('import-user-style-dialog', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return null;
+ipcMain.handle('import-user-style-dialog', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return null;
   const result = await showOpenDialogAboveOverlay({
     title: '导入用户样式',
     properties: ['openFile'],
@@ -4730,7 +4814,7 @@ ipcMain.handle('import-user-style-dialog', async () => {
       { name: '用户样式', extensions: ['css'] },
       { name: '所有文件', extensions: ['*'] }
     ]
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return null;
   try {
     const imported = importUserStyle(dataDir, result.filePaths[0]);
@@ -4977,12 +5061,13 @@ function saveAmbientCovers(covers) {
 ipcMain.handle('set-sound-cover', async (event, type) => {
   const valid = AMBIENT_TYPES.includes(type) || isCustomSoundType(type);
   if (!valid) return { success: false, error: '音效类型无效' };
-  if (!overlayWin || overlayWin.isDestroyed()) return { success: false, error: '遮罩不可用' };
+  const parent = senderWindow(event);
+  if (!parent) return { success: false, error: '窗口不可用' };
   const result = await showOpenDialogAboveOverlay({
     title: '选择背景图',
     filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }],
     properties: ['openFile']
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return { success: false, canceled: true };
   const covers = loadAmbientCovers();
   covers[type] = result.filePaths[0];
@@ -5003,13 +5088,14 @@ ipcMain.handle('clear-sound-cover', async (event, type) => {
 ipcMain.handle('get-sound-covers', async () => loadAmbientCovers());
 
 ipcMain.handle('get-custom-sounds', async () => loadCustomSounds());
-ipcMain.handle('add-custom-sounds', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return loadCustomSounds();
+ipcMain.handle('add-custom-sounds', async (event) => {
+  const parent = senderWindow(event);
+  if (!parent) return loadCustomSounds();
   const result = await showOpenDialogAboveOverlay({
     title: '选择自定义环境音音频（可多选）',
     filters: [{ name: '音频文件', extensions: ['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'webm'] }],
     properties: ['openFile', 'multiSelections']
-  });
+  }, parent);
   if (result.canceled || result.filePaths.length === 0) return loadCustomSounds();
   const list = loadCustomSounds();
   const existing = new Set(list.map(c => c.path.toLowerCase()));
@@ -5421,20 +5507,13 @@ ipcMain.handle('phone-link:unlock-phone', async () => {
     return { ok: false, error: (r && (r.error || (r.json && r.json.err))) || '解锁手机失败' };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
 });
-// 立即快速锁屏（计划外锁机 1 小时，联动手机）：设置页窗口拉起 --quick-start 实例；生产实例内直接延长并进入遮罩
+// 立即快速锁屏（计划外锁机 1 小时，联动手机）：设置窗口与正常实例同进程，直接延长并进入遮罩
 ipcMain.handle('phone-link:quick-lock-pc', async () => {
   try {
-    if (!isSettingsMode) {
-      extendLockTime(60);
-      if (!overlayWin) { minimizeAllWindows(); setTimeout(() => createOverlay(), 300); }
-      return { ok: true, mode: 'in-process' };
-    }
-    const exe = app.isPackaged ? app.getPath('exe') : process.execPath;
-    const args = app.isPackaged ? ['--quick-start'] : [path.join(__dirname), '--quick-start'];
-    const child = spawn(exe, args, { detached: true, stdio: 'ignore' });
-    child.unref();
-    logToFile('INFO', '设置页请求快速锁屏：已拉起 --quick-start 实例', { exe, args });
-    return { ok: true, mode: 'spawn' };
+    if (overlayWin && !overlayWin.isDestroyed()) return { ok: true, mode: 'already_locked' };
+    extendLockTime(60);
+    if (!overlayWin) { minimizeAllWindows(); setTimeout(() => { if (!overlayWin) createOverlay(); }, 300); }
+    return { ok: true, mode: 'in-process' };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
 });
 ipcMain.handle('phone-link:push-wallpaper', async () => {
@@ -5455,14 +5534,15 @@ ipcMain.handle('phone-link:autosync-now', async () => {
 });
 // 电脑锁屏壁纸（独立于环境音背景图；播放环境音时封面层叠加在壁纸之上）
 ipcMain.handle('get-lock-wallpaper', async () => getLockWallpaperPayload());
-ipcMain.handle('pick-lock-wallpaper', async () => {
+ipcMain.handle('pick-lock-wallpaper', async (event) => {
   try {
-    if (!overlayWin || overlayWin.isDestroyed()) return { ok: false, error: '窗口未就绪' };
+    const parent = senderWindow(event);
+    if (!parent) return { ok: false, error: '窗口未就绪' };
     const result = await showOpenDialogAboveOverlay({
       title: '选择电脑锁屏壁纸',
       properties: ['openFile'],
       filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] }]
-    });
+    }, parent);
     if (result.canceled || !result.filePaths || !result.filePaths.length) return { ok: false, canceled: true };
     const src = result.filePaths[0];
     const img = nativeImage.createFromPath(src);
@@ -5706,7 +5786,8 @@ function scheduleCookieFlush() {
 
 // ========== 数据备份 / 导入 ==========
 ipcMain.handle('export-all-data', async (event, opts) => {
-  if (!overlayWin || overlayWin.isDestroyed()) return { canceled: true };
+  const parentWin = senderWindow(event);
+  if (!parentWin) return { canceled: true };
   // 先让用户选择保存位置：通过 showSaveDialogAboveOverlay 在对话框显示期间临时取消
   // overlay 的 screen-saver 级置顶，关闭后恢复原置顶策略，避免位置选择框被锁屏压在下方看不见，再打包写盘
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
@@ -5716,7 +5797,7 @@ ipcMain.handle('export-all-data', async (event, opts) => {
       title: '导出 FocusLocker 数据',
       defaultPath: `FocusLocker-备份-${stamp}.zip`,
       filters: [{ name: 'ZIP 备份文件', extensions: ['zip'] }]
-    });
+    }, parentWin);
   } catch (e) {
     return { success: false, error: '打开保存对话框失败：' + e.message };
   }
@@ -5731,14 +5812,15 @@ ipcMain.handle('export-all-data', async (event, opts) => {
   }
 });
 
-ipcMain.handle('import-all-data', async () => {
-  if (!overlayWin || overlayWin.isDestroyed()) return { canceled: true };
+ipcMain.handle('import-all-data', async (event) => {
+  const parentWin = senderWindow(event);
+  if (!parentWin) return { canceled: true };
   try {
     const result = await showOpenDialogAboveOverlay({
       title: '选择 FocusLocker 备份文件',
       filters: [{ name: 'ZIP 备份文件', extensions: ['zip'] }],
       properties: ['openFile']
-    });
+    }, parentWin);
     if (result.canceled || !result.filePaths.length) return { canceled: true };
     const buf = fs.readFileSync(result.filePaths[0]);
     const r = await applyBackupZip(buf, { dataDir, baseDir, browserViewSession });
@@ -5757,15 +5839,6 @@ app.whenReady().then(async () => {
     await new Promise(r => setTimeout(r, AUTO_START_DELAY_MS));
   }
   if (!ensureAdmin()) return;
-  if (isSettingsMode) {
-    // 独立设置与锁屏预览：仅加载配置/设置，不启用真实锁定、看门狗、自启、网站视图与系统静音
-    loadConfig();
-    loadFocusSettings();
-    initFocusStats();
-    initPhoneLink();
-    createSettingsWindow();
-    return;
-  }
   loadConfig();
   clearTimerResultFile(); // 次日启动时清除上次锁屏落盘的计时结果
   loadFocusSettings();
@@ -5860,22 +5933,20 @@ app.whenReady().then(async () => {
     });
   // 自启动配置始终应用（含快速模式，避免用户常用快捷方式启动导致配置永不写入）
   // 同时启动看门狗：taskkill /f 强杀后自动拉起；每次启动先清除上次遗留的优雅退出标记
-  if (!isSettingsMode) {
-    try { fs.rmSync(GRACE_EXIT_FLAG, { force: true }); } catch (e) {}
-    if (guardEnabled) {
-      // 被看门狗强杀拉起：进入 20 分钟紧急退出冷却，防止"杀进程重启"绕过锁屏
-      try {
-        if (fs.existsSync(WATCHDOG_RESTART_FLAG)) {
-          emergencyCooldownUntil = Date.now() + 20 * 60 * 1000;
-          cooldownPauseTime = Date.now(); // 遮罩创建前暂停冷却，创建后恢复
-          logToFile('WARN', '检测到看门狗重启标记，进入 20 分钟紧急退出冷却（遮罩创建前暂停）');
-        }
-        fs.rmSync(WATCHDOG_RESTART_FLAG, { force: true });
-      } catch (e) {}
-    }
-    applyAutoLaunch();
-    startWatchdog();
+  try { fs.rmSync(GRACE_EXIT_FLAG, { force: true }); } catch (e) {}
+  if (guardEnabled) {
+    // 被看门狗强杀拉起：进入 20 分钟紧急退出冷却，防止"杀进程重启"绕过锁屏
+    try {
+      if (fs.existsSync(WATCHDOG_RESTART_FLAG)) {
+        emergencyCooldownUntil = Date.now() + 20 * 60 * 1000;
+        cooldownPauseTime = Date.now(); // 遮罩创建前暂停冷却，创建后恢复
+        logToFile('WARN', '检测到看门狗重启标记，进入 20 分钟紧急退出冷却（遮罩创建前暂停）');
+      }
+      fs.rmSync(WATCHDOG_RESTART_FLAG, { force: true });
+    } catch (e) {}
   }
+  applyAutoLaunch();
+  startWatchdog();
   // 定期校验看门狗（任务存在性 / 守护进程存活），被反杀后重新拉起
   setInterval(ensureWatchdog, 30000);
 
@@ -5893,6 +5964,10 @@ app.whenReady().then(async () => {
     checkTimer = setInterval(checkTimeAndToggle, 30 * 1000);
     checkTimeAndToggle();
   }
+  // --settings / --preview：正常模式启动完成后打开设置窗口（同一进程、同一份数据；若当前处于锁屏则让遮罩切到设置页）
+  if (wantsSettingsWindow) {
+    try { openSettingsWindow(); } catch (e) { logToFile('WARN', '启动后打开设置窗口失败', e.message); }
+  }
 }).catch(err => {
   try { console.error('启动失败:', err && (err.stack || err.message || err)); } catch (e) { }
   logToFile('FATAL', '启动失败', err.stack);
@@ -5901,14 +5976,14 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {});
 app.on('before-quit', () => {
-  // 设置与预览窗口退出时绝不能写优雅退出标记或删除看门狗任务（会破坏后台生产实例的守护）
-  if (!isSettingsMode) {
-    // 优雅退出标记：写入自身 PID，看门狗据此判断"主动退出"而不再重启
+  if (!NO_SYSTEM_HOOKS) {
+    // 正常模式退出：优雅退出标记：写入自身 PID，看门狗据此判断"主动退出"而不再重启
     try { fs.writeFileSync(GRACE_EXIT_FLAG, String(process.pid)); } catch (e) {}
     // 删除看门狗计划任务（task 与 proc 模式都清理，配合优雅退出标记双保险，防止优雅退出后仍被拉起）
     spawn('schtasks', ['/Delete', '/TN', GUARD_TASK_NAME, '/F'], { windowsHide: true, stdio: 'ignore' });
     spawn('schtasks', ['/Delete', '/TN', GUARD_PROC_TASK_NAME, '/F'], { windowsHide: true, stdio: 'ignore' });
   }
+  if (settingsWin && !settingsWin.isDestroyed()) { try { settingsWin.destroy(); } catch (e) {} }
   // 关闭所有扩展 UI 窗口（before-quit 阶段若用户手动关遮罩后打开的窗口可能仍存在）
   for (const w of [...openExtensionWindows]) {
     try { if (w && !w.isDestroyed()) w.close(); } catch (_) {}

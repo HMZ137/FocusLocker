@@ -14,6 +14,9 @@ contextBridge.exposeInMainWorld('utils', {
     return { line1: `${y}/${m}/${d} 周${day}`, line2: `${hh}:${mm}:${ss}` };
   },
   getSettingsMode: () => ipcRenderer.invoke('get-settings-mode'),
+  onFocusSettingsPage: (callback) => {
+    ipcRenderer.on('focus-settings-page', () => callback());
+  },
   getInstantMode: () => ipcRenderer.invoke('get-instant-mode'),
   // 设置页「预览锁屏」：进入 15 秒全屏预览，倒计时结束自动返回设置页
   startLockPreview: (seconds) => ipcRenderer.invoke('start-lock-preview', seconds),
