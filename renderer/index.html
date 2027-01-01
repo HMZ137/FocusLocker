@@ -1313,6 +1313,27 @@
       pointer-events: none;
     }
 
+    /* 电脑锁屏壁纸层：位于环境音封面层(cover-layer, z-index:1)之下、遮罩渐变背景之上；
+       环境音播放时封面图仍叠加在壁纸之上，互不替代。--wp-dim 为图片暗化比例(0~0.9)。 */
+    .lock-wallpaper {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      background-size: cover;
+      background-position: center;
+      background-repeat: no-repeat;
+      opacity: 0;
+      transition: opacity 0.45s var(--ease-out);
+      pointer-events: none;
+    }
+    .lock-wallpaper::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: rgba(0, 0, 0, var(--wp-dim, 0));
+      pointer-events: none;
+    }
+
     .overlay::after {
       content: '';
       position: absolute;
@@ -5970,6 +5991,7 @@
   </div>
 
   <div class="overlay">
+    <div class="lock-wallpaper" id="lockWallpaper"></div>
     <div class="cover-layer" id="coverLayer"></div>
     <div class="left" id="leftArea">
       <div class="top-trigger" id="topTrigger"></div>
@@ -6555,6 +6577,56 @@
                   <button class="action-btn-small" type="button" onclick="syncRulesToPhoneFromUI()">同步时段到手机</button>
                   <button class="action-btn-small" type="button" onclick="pullRulesFromPhoneFromUI()">从手机拉取时段</button>
                   <span class="cfg-hint" id="phoneLinkStatusHint">未检测</span>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px">
+                  <span style="opacity:.8">壁纸同步：</span>
+                  <button class="action-btn-small" type="button" onclick="pushWallpaperToPhoneFromUI()">推送电脑壁纸到手机</button>
+                  <button class="action-btn-small" type="button" onclick="pullWallpaperFromPhoneFromUI()">从手机拉取壁纸到电脑</button>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px">
+                  <span style="opacity:.8">远程锁机：</span>
+                  <input type="number" id="cfgPhoneLockMin" min="1" max="1440" value="30" style="width:76px" title="锁定分钟数（1~1440）" />
+                  <span style="opacity:.75">分钟</span>
+                  <button class="action-btn-small" type="button" onclick="lockPhoneNowFromUI()">立即锁手机</button>
+                  <button class="action-btn-small" type="button" onclick="unlockPhoneNowFromUI()">解锁手机</button>
+                  <button class="action-btn-small" type="button" onclick="quickLockPcFromUI()">立即锁电脑 1 小时（联动手机）</button>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px">
+                  <span style="opacity:.8">手机使用报告：</span>
+                  <button class="action-btn-small" type="button" onclick="pullPhoneReportFromUI()">拉取近 7 天报告</button>
+                  <span class="cfg-hint" id="phoneReportPathHint"></span>
+                </div>
+                <pre id="phoneReportBox" style="display:none;white-space:pre-wrap;margin:0;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.05);font-size:12px;line-height:1.6;max-height:220px;overflow:auto;width:100%"></pre>
+                <div style="width:100%;border-top:1px dashed rgba(255,255,255,.14);padding-top:8px;display:grid;gap:8px">
+                  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12px">
+                    <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="cfgAutoSyncEnabled" /> 自动同步（每天在以下时间执行，改完保存配置生效）</label>
+                    <input type="text" id="cfgAutoSyncTimes" placeholder="同步时间，如 07:30, 12:30, 22:00" autocomplete="off" style="flex:1;min-width:220px" />
+                  </div>
+                  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12px">
+                    <span style="opacity:.85">同步内容：</span>
+                    <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="cfgAutoSyncRules" /> 时段规则（电脑→手机）</label>
+                    <label style="display:flex;align-items:center;gap:5px">壁纸
+                      <select id="cfgAutoSyncWallpaper" style="width:auto">
+                        <option value="pull">手机→电脑</option>
+                        <option value="push">电脑→手机</option>
+                        <option value="off">不同步</option>
+                      </select>
+                    </label>
+                    <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="cfgAutoSyncReport" /> 手机使用报告</label>
+                    <button class="action-btn-small" type="button" onclick="runAutoSyncNowFromUI()">立即执行一次（按已保存配置）</button>
+                  </div>
+                  <span class="cfg-hint" id="autoSyncStatusHint">自动同步未启用</span>
+                </div>
+              </div>
+              <div class="setting-row setting-row-col">
+                <div class="setting-label">
+                  <span>电脑锁屏壁纸（位于环境音背景之下，不影响环境音封面）</span>
+                  <small>设置电脑锁屏时显示的背景图或渐变，可与手机锁屏壁纸互相推送/拉取；播放环境音时封面图仍叠加在壁纸之上。</small>
+                </div>
+                <div class="cfg-daily-actions">
+                  <button class="action-btn-small" type="button" onclick="pickPcWallpaperFromUI()">选择图片</button>
+                  <button class="action-btn-small" type="button" onclick="clearPcWallpaperFromUI()">清除壁纸</button>
+                  <span class="cfg-hint" id="lockWallpaperHint">未设置</span>
                 </div>
               </div>
               <div class="setting-row">
@@ -8045,6 +8117,32 @@
       const list = await window.utils.removeCustomSound(id);
       if (Array.isArray(list)) {customSoundsList = list; renderCustomSounds(); renderSoundMix(); renderSoundCovers();}
     }
+
+    // ---- 电脑锁屏壁纸层（位于环境音封面层之下，不影响环境音背景）----
+    function applyLockWallpaper(wp) {
+      const el = document.getElementById('lockWallpaper');
+      if (!el) return;
+      if (!wp || wp.type === 'none') {
+        el.style.opacity = '0';
+        el.style.removeProperty('--wp-dim');
+        return;
+      }
+      if (wp.type === 'image' && wp.dataUrl) {
+        el.style.backgroundImage = 'url("' + wp.dataUrl + '")';
+        el.style.setProperty('--wp-dim', String(Math.max(0, Math.min(90, Number(wp.dim) || 0)) / 100));
+        el.style.opacity = '1';
+      } else if (wp.type === 'gradient' && wp.top && wp.bottom) {
+        el.style.backgroundImage = 'linear-gradient(180deg, ' + wp.top + ', ' + wp.bottom + ')';
+        el.style.setProperty('--wp-dim', '0');
+        el.style.opacity = '1';
+      } else {
+        el.style.opacity = '0';
+      }
+    }
+    try {
+      if (window.utils && window.utils.getLockWallpaper) window.utils.getLockWallpaper().then(applyLockWallpaper).catch(() => {});
+      if (window.utils && window.utils.onLockWallpaperChanged) window.utils.onLockWallpaperChanged(applyLockWallpaper);
+    } catch (e) { /* ignore */ }
 
     function setCover() {
       const el = document.getElementById('coverLayer');
@@ -9678,7 +9776,14 @@
         _plChk('cfgPhoneLockPhone', pl.lockPhoneWithPc !== false);
         _plChk('cfgPhoneLockPc', pl.lockPcWithPhone !== false);
         _plChk('cfgPhoneSyncRules', pl.syncRulesOnSave !== false);
+        const _auto = pl.autoSync || {};
+        _plChk('cfgAutoSyncEnabled', _auto.enabled);
+        _plVal('cfgAutoSyncTimes', Array.isArray(_auto.times) ? _auto.times.join(', ') : (_auto.times || ''));
+        _plChk('cfgAutoSyncRules', _auto.rules !== false);
+        const _awp = document.getElementById('cfgAutoSyncWallpaper'); if (_awp) _awp.value = _auto.wallpaper || 'pull';
+        _plChk('cfgAutoSyncReport', _auto.report);
         if (typeof refreshPhoneLinkStatusUI === 'function') refreshPhoneLinkStatusUI();
+        if (typeof refreshLockWallpaperHint === 'function') refreshLockWallpaperHint();
       } catch (e) {console.error('读取配置文件失败', e);}
     }
 
@@ -9709,7 +9814,8 @@
             code: String(val('cfgPhoneCode', '') || '').trim(),
             lockPhoneWithPc: chk('cfgPhoneLockPhone'),
             lockPcWithPhone: chk('cfgPhoneLockPc'),
-            syncRulesOnSave: chk('cfgPhoneSyncRules')
+            syncRulesOnSave: chk('cfgPhoneSyncRules'),
+            autoSync: readAutoSyncForm()
           };
         })()
       };
@@ -9729,6 +9835,17 @@
     }
 
     // ---- 手机联动（局域网 · 安卓端 FocusLocker）----
+    function readAutoSyncForm() {
+      const val = (id, d) => { const el = document.getElementById(id); return el ? el.value : d; };
+      const chk = (id) => { const el = document.getElementById(id); return !!(el && el.checked); };
+      return {
+        enabled: chk('cfgAutoSyncEnabled'),
+        times: String(val('cfgAutoSyncTimes', '') || '').trim(),
+        rules: chk('cfgAutoSyncRules'),
+        wallpaper: String(val('cfgAutoSyncWallpaper', 'pull') || 'pull'),
+        report: chk('cfgAutoSyncReport')
+      };
+    }
     function readPhoneLinkForm() {
       const val = (id, d) => { const el = document.getElementById(id); return el ? el.value : d; };
       const chk = (id) => { const el = document.getElementById(id); return !!(el && el.checked); };
@@ -9739,8 +9856,29 @@
         code: String(val('cfgPhoneCode', '') || '').trim(),
         lockPhoneWithPc: chk('cfgPhoneLockPhone'),
         lockPcWithPhone: chk('cfgPhoneLockPc'),
-        syncRulesOnSave: chk('cfgPhoneSyncRules')
+        syncRulesOnSave: chk('cfgPhoneSyncRules'),
+        autoSync: readAutoSyncForm()
       };
+    }
+    const PHONE_LOCK_SOURCE_LABEL = { schedule: '时段计划', manual: '手动专注·计划外', remote: '远程指令·计划外', pc: '电脑联动', resume: '临时退出恢复' };
+    function phoneLockSourceLabel(p) {
+      const src = (p && p.lockSource) || '';
+      if (!src) return (p && p.outOfPlan) ? '计划外' : '未知来源';
+      return PHONE_LOCK_SOURCE_LABEL[src] || src;
+    }
+    function autoSyncScopeLabel(au) {
+      const parts = [];
+      if (au.rules !== false) parts.push('时段规则→手机');
+      if (au.wallpaper === 'pull') parts.push('壁纸 手机→电脑');
+      else if (au.wallpaper === 'push') parts.push('壁纸 电脑→手机');
+      if (au.report) parts.push('使用报告');
+      return parts.length ? parts.join('、') : '未勾选内容';
+    }
+    function fmtAutoSyncLast(last) {
+      if (!last) return '';
+      const t = new Date(last.at || Date.now());
+      const hh = String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
+      return ' ｜ 最近 ' + hh + '（' + (last.trigger || '自动') + '）' + (last.ok ? '成功' : '有失败项') + '：' + (last.lines || []).join('；');
     }
     function setPhoneLinkHint(text) {
       const el = document.getElementById('phoneLinkStatusHint');
@@ -9749,16 +9887,129 @@
     async function refreshPhoneLinkStatusUI() {
       try {
         const st = await window.utils.getPhoneLinkStatus();
-        if (!st) { setPhoneLinkHint('未启用'); return; }
+        const autoEl = document.getElementById('autoSyncStatusHint');
+        if (!st) { setPhoneLinkHint('未启用'); if (autoEl) autoEl.textContent = '自动同步未启用'; return; }
+        const au = st.autoSync || {};
+        if (autoEl) {
+          let txt = au.enabled
+            ? ('自动同步：每天 ' + ((au.times || []).join('、') || '（未填时间）') + ' · ' + autoSyncScopeLabel(au))
+            : '自动同步未启用';
+          txt += fmtAutoSyncLast(st.autoSyncLast);
+          autoEl.textContent = txt;
+        }
         if (!st.enabled) { setPhoneLinkHint('未启用'); return; }
         if (!st.configured) { setPhoneLinkHint('已启用，待填写手机 IP/连接码'); return; }
         if (st.reachable) {
           const p = st.phone || {};
-          setPhoneLinkHint('已连通 ' + st.host + ':' + st.port + ' · 手机' + (p.locked ? ('锁定中（' + (p.mode === 'strict' ? '严格' : '一般') + '）') : '未锁定'));
+          let txt = '已连通 ' + st.host + ':' + st.port + ' · 手机';
+          if (p.locked) {
+            const remain = p.lockEndAt > 0 ? ('·剩 ' + Math.max(0, Math.ceil((p.lockEndAt - (p.serverTime || Date.now())) / 60000)) + ' 分') : '·持续锁定';
+            txt += '锁定中（' + phoneLockSourceLabel(p) + '·' + (p.mode === 'strict' ? '严格' : '一般') + remain + '）';
+          } else if (p.tempExitActive) {
+            txt += '临时退出中（到期自动恢复锁定）';
+          } else {
+            txt += '未锁定';
+          }
+          setPhoneLinkHint(txt);
         } else {
           setPhoneLinkHint('无法连接：' + (st.lastError || '手机不可达') + '（保存配置后生效）');
         }
       } catch (e) { setPhoneLinkHint('状态读取失败'); }
+    }
+    async function refreshLockWallpaperHint() {
+      const el = document.getElementById('lockWallpaperHint');
+      if (!el) return;
+      try {
+        const wp = await window.utils.getLockWallpaper();
+        if (!wp || wp.type === 'none') { el.textContent = '未设置（锁屏使用默认毛玻璃背景）'; return; }
+        const from = wp.source === 'phone' ? ' · 来自手机' : (wp.source === 'pc' ? ' · 本机设置' : '');
+        if (wp.type === 'image') el.textContent = '当前：图片' + (wp.name ? '（' + wp.name + '）' : '') + ' · 暗化 ' + Math.round((wp.dim || 0)) + '%' + from;
+        else el.textContent = '当前：渐变' + (wp.name ? '「' + wp.name + '」' : '') + from;
+      } catch (e) { el.textContent = '读取失败'; }
+    }
+    async function pickPcWallpaperFromUI() {
+      try {
+        const r = await window.utils.pickLockWallpaper();
+        if (r && r.ok) {
+          applyLockWallpaper(r.wallpaper);
+          refreshLockWallpaperHint();
+          showSystemToast('已设置电脑锁屏壁纸');
+        } else if (!(r && r.canceled)) {
+          showSystemToast('设置壁纸失败：' + ((r && r.error) || '未知错误'));
+        }
+      } catch (e) { showSystemToast('设置壁纸失败：' + e.message); }
+    }
+    async function clearPcWallpaperFromUI() {
+      try {
+        const r = await window.utils.clearLockWallpaper();
+        if (r && r.ok) { applyLockWallpaper(r.wallpaper); refreshLockWallpaperHint(); showSystemToast('已清除电脑锁屏壁纸'); }
+        else showSystemToast('清除壁纸失败：' + ((r && r.error) || '未知错误'));
+      } catch (e) { showSystemToast('清除壁纸失败：' + e.message); }
+    }
+    async function pushWallpaperToPhoneFromUI() {
+      setPhoneLinkHint('正在推送壁纸到手机…');
+      try {
+        const r = await window.utils.pushPhoneWallpaper();
+        if (r && r.ok) showSystemToast('已推送电脑壁纸到手机（' + (r.applied === 'image' ? '图片' : '预设渐变') + '）');
+        else showSystemToast('推送壁纸失败：' + ((r && r.error) || '未知错误'));
+      } catch (e) { showSystemToast('推送壁纸失败：' + e.message); }
+      refreshPhoneLinkStatusUI();
+    }
+    async function pullWallpaperFromPhoneFromUI() {
+      setPhoneLinkHint('正在从手机拉取壁纸…');
+      try {
+        const r = await window.utils.pullPhoneWallpaper();
+        if (r && r.ok) {
+          applyLockWallpaper(r.wallpaper);
+          refreshLockWallpaperHint();
+          showSystemToast('已从手机拉取壁纸：' + (r.applied === 'image' ? '图片' : (r.applied === 'gradient' ? '预设渐变' : '手机为默认背景，已清除电脑壁纸')));
+        } else showSystemToast('拉取手机壁纸失败：' + ((r && r.error) || '未知错误'));
+      } catch (e) { showSystemToast('拉取手机壁纸失败：' + e.message); }
+      refreshPhoneLinkStatusUI();
+    }
+    async function lockPhoneNowFromUI() {
+      const el = document.getElementById('cfgPhoneLockMin');
+      const minutes = Math.max(1, Math.min(1440, parseInt(el && el.value, 10) || 30));
+      try {
+        const r = await window.utils.lockPhoneNow({ minutes });
+        showSystemToast(r && r.ok ? (r.message || ('已锁定手机 ' + minutes + ' 分钟')) : ('锁定手机失败：' + ((r && r.error) || '未知错误')));
+      } catch (e) { showSystemToast('锁定手机失败：' + e.message); }
+      refreshPhoneLinkStatusUI();
+    }
+    async function unlockPhoneNowFromUI() {
+      try {
+        const r = await window.utils.unlockPhoneNow();
+        showSystemToast(r && r.ok ? '已解锁手机' : ('解锁手机失败：' + ((r && r.error) || '未知错误')));
+      } catch (e) { showSystemToast('解锁手机失败：' + e.message); }
+      refreshPhoneLinkStatusUI();
+    }
+    async function quickLockPcFromUI() {
+      if (!window.confirm('将立即全屏锁定本机 1 小时（快速模式），并同步锁定手机；确定继续？')) return;
+      try {
+        const r = await window.utils.quickLockPc();
+        showSystemToast(r && r.ok ? '已触发快速锁屏（1 小时），手机联动随锁屏生效' : ('触发快速锁屏失败：' + ((r && r.error) || '未知错误')));
+      } catch (e) { showSystemToast('触发快速锁屏失败：' + e.message); }
+    }
+    async function pullPhoneReportFromUI() {
+      const box = document.getElementById('phoneReportBox');
+      const hint = document.getElementById('phoneReportPathHint');
+      if (hint) hint.textContent = '拉取中…';
+      try {
+        const r = await window.utils.pullPhoneReport({ days: 7 });
+        if (r && r.ok) {
+          if (box) { box.style.display = 'block'; box.textContent = (r.lines || []).join('\n'); }
+          if (hint) hint.textContent = '已保存：' + (r.path || 'phone-report-latest.json');
+        } else if (hint) hint.textContent = '拉取失败：' + ((r && r.error) || '未知错误');
+      } catch (e) { if (hint) hint.textContent = '拉取失败：' + e.message; }
+    }
+    async function runAutoSyncNowFromUI() {
+      showSystemToast('正在执行自动同步…');
+      try {
+        const r = await window.utils.runPhoneAutoSyncNow();
+        if (r && r.lines && r.lines.length) showSystemToast(r.lines.join('；').slice(0, 200));
+        else showSystemToast(r && r.ok ? '自动同步完成' : ('自动同步失败：' + ((r && r.error) || '未知错误')));
+      } catch (e) { showSystemToast('自动同步失败：' + e.message); }
+      refreshPhoneLinkStatusUI();
     }
     async function testPhoneLinkFromUI() {
       setPhoneLinkHint('正在测试连接…');

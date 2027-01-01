@@ -21,8 +21,92 @@ function normalizePhoneConfig(raw) {
     code: String(c.code || '').trim(),
     lockPhoneWithPc: c.lockPhoneWithPc !== false,
     lockPcWithPhone: c.lockPcWithPhone !== false,
-    syncRulesOnSave: c.syncRulesOnSave !== false
+    syncRulesOnSave: c.syncRulesOnSave !== false,
+    autoSync: normalizeAutoSync(c.autoSync)
   };
+}
+
+/** 自动同步时间列表：支持数组或 "07:30, 12:30" 文本，去重、排序、忽略非法项，统一 HH:MM。 */
+function normalizeSyncTimes(input) {
+  const arr = Array.isArray(input) ? input : String(input == null ? '' : input).split(/[,，;；\s]+/);
+  const out = [];
+  for (const item of arr) {
+    const raw = String(item == null ? '' : item).trim().replace(/：/g, ':').replace(/\./g, ':');
+    const m = /^(\d{1,2}):(\d{1,2})$/.exec(raw);
+    if (!m) continue;
+    const h = Number(m[1]);
+    const mi = Number(m[2]);
+    if (!(h >= 0 && h <= 23 && mi >= 0 && mi <= 59)) continue;
+    const t = pad2(h) + ':' + pad2(mi);
+    if (!out.includes(t)) out.push(t);
+  }
+  out.sort();
+  return out;
+}
+
+/** 解析设置页输入的时间文本，同时返回非法项便于保存时提示。 */
+function parseSyncTimesInput(text) {
+  const arr = String(text == null ? '' : text).split(/[,，;；\s]+/).filter(Boolean);
+  const invalid = [];
+  for (const item of arr) {
+    const raw = String(item).trim().replace(/：/g, ':').replace(/\./g, ':');
+    const m = /^(\d{1,2}):(\d{1,2})$/.exec(raw);
+    if (!m) { invalid.push(item); continue; }
+    const h = Number(m[1]);
+    const mi = Number(m[2]);
+    if (!(h >= 0 && h <= 23 && mi >= 0 && mi <= 59)) invalid.push(item);
+  }
+  return { times: normalizeSyncTimes(arr), invalid };
+}
+
+function normalizeAutoSync(raw) {
+  const a = raw && typeof raw === 'object' ? raw : {};
+  const wallpaper = a.wallpaper === 'push' ? 'push' : (a.wallpaper === 'off' ? 'off' : 'pull');
+  return {
+    enabled: !!a.enabled,
+    times: normalizeSyncTimes(a.times),
+    rules: a.rules !== false,
+    wallpaper,
+    report: !!a.report
+  };
+}
+
+/** 当前时刻（HH:MM）命中的自动同步时间点（空数组表示没到点）。 */
+function dueAutoSyncTimes(times, date) {
+  const d = date instanceof Date ? date : new Date();
+  const cur = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  return normalizeSyncTimes(times).filter(t => t === cur);
+}
+
+/** 手机当前锁定是否属于手机侧发起（电脑应跟随进入遮罩）；电脑自己下发的 pc 锁不回头触发。 */
+function shouldFollowPhoneLock(opts) {
+  const o = opts || {};
+  if (!o.enabled || !o.lockPcWithPhone) return false;
+  if (!o.locked) return false;
+  if (o.phoneLockedByPc) return false;
+  const src = (o.phoneStatus && o.phoneStatus.lockSource) || '';
+  if (src === 'pc') return false;
+  return true;
+}
+
+/** 电脑进入锁屏后是否向手机下发锁定；手机已自行锁定时不覆盖，手机已是 pc 锁时接管归属（adopt）。 */
+function decidePcLockPush(opts) {
+  const o = opts || {};
+  if (o.phoneForcedLock) return { push: false, reason: 'following_phone' };
+  if (!o.reachable) return { push: false, reason: 'unreachable' };
+  const st = o.phoneStatus || {};
+  if (st.locked) {
+    if (st.lockSource === 'pc') return { push: false, reason: 'already_pc_locked', adopt: true };
+    return { push: false, reason: 'phone_self_locked' };
+  }
+  return { push: true, reason: '' };
+}
+
+/** 电脑解锁后是否回收手机上的联动锁（只解除电脑自己下发的 pc 来源锁）。 */
+function decidePcUnlockPush(opts) {
+  const o = opts || {};
+  if (!o.phoneLockedByPc) return { push: false, reason: 'not_owned' };
+  return { push: true, reason: '' };
 }
 
 function pad2(n) {
@@ -200,12 +284,31 @@ class PhoneLink {
     const body = {
       minutes: Math.max(0, Math.min(1440, parseInt(o.minutes, 10) || 0)),
       mode: o.mode === 'strict' ? 'strict' : 'normal',
-      reason: String(o.reason || '电脑端 FocusLocker 联动锁定')
+      reason: String(o.reason || '电脑端 FocusLocker 联动锁定'),
+      source: o.source === 'remote' ? 'remote' : 'pc'
     };
+    if (o.force) body.force = true;
     return this.request('POST', API_PREFIX + '/lock', body, 3500);
   }
 
-  unlockPhone() { return this.request('POST', API_PREFIX + '/unlock', {}, 3500); }
+  /** 解锁手机：默认带 onlySource=pc 守卫，只解除电脑联动下发的锁定，不动手机自己的锁。 */
+  unlockPhone(opts) {
+    const o = opts || {};
+    const body = {};
+    if (o.onlySource !== false) body.onlySource = String(o.onlySource || 'pc');
+    return this.request('POST', API_PREFIX + '/unlock', body, 3500);
+  }
+
+  fetchWallpaper(timeoutMs) { return this.request('GET', API_PREFIX + '/wallpaper', null, timeoutMs || 12000); }
+
+  pushWallpaper(payload, timeoutMs) { return this.request('POST', API_PREFIX + '/wallpaper', payload || {}, timeoutMs || 20000); }
+
+  fetchReport(daysOrQuery, timeoutMs) {
+    const q = typeof daysOrQuery === 'string'
+      ? daysOrQuery.replace(/^\?/, '')
+      : ('days=' + Math.max(1, parseInt(daysOrQuery, 10) || 7));
+    return this.request('GET', API_PREFIX + '/report?' + q, null, timeoutMs || 15000);
+  }
 
   fetchRules() { return this.request('GET', API_PREFIX + '/rules', null, 3500); }
 
@@ -278,10 +381,14 @@ class PhoneLink {
       port: this.cfg.port,
       reachable: this.reachable,
       locked: !!(this.phoneStatus && this.phoneStatus.locked),
+      lockSource: (this.phoneStatus && this.phoneStatus.lockSource) || '',
+      outOfPlan: !!(this.phoneStatus && this.phoneStatus.locked && this.phoneStatus.outOfPlan),
+      lockedByPc: !!(this.phoneStatus && this.phoneStatus.locked && this.phoneStatus.lockSource === 'pc'),
       phone: this.phoneStatus,
       lastError: this.lastError,
       lastSyncAt: this.lastSyncAt,
       lastRulesSync: this.lastRulesSync,
+      autoSync: this.cfg.autoSync,
       settings: { ...this.cfg }
     };
   }
@@ -290,6 +397,13 @@ class PhoneLink {
 module.exports = {
   PhoneLink,
   normalizePhoneConfig,
+  normalizeAutoSync,
+  normalizeSyncTimes,
+  parseSyncTimesInput,
+  dueAutoSyncTimes,
+  shouldFollowPhoneLock,
+  decidePcLockPush,
+  decidePcUnlockPush,
   pcRangesToPhoneRules,
   phoneRulesToPcRanges,
   minutesToHHMM,

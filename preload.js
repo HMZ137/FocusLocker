@@ -231,6 +231,21 @@ contextBridge.exposeInMainWorld('utils', {
   onPhoneLinkStatus: (callback) => {
     ipcRenderer.on('phone-link-status', (event, snapshot) => callback(snapshot));
   },
+  lockPhoneNow: (opts) => ipcRenderer.invoke('phone-link:lock-phone', opts),
+  unlockPhoneNow: () => ipcRenderer.invoke('phone-link:unlock-phone'),
+  quickLockPc: () => ipcRenderer.invoke('phone-link:quick-lock-pc'),
+  pushPhoneWallpaper: () => ipcRenderer.invoke('phone-link:push-wallpaper'),
+  pullPhoneWallpaper: () => ipcRenderer.invoke('phone-link:pull-wallpaper'),
+  pullPhoneReport: (opts) => ipcRenderer.invoke('phone-link:pull-report', opts),
+  runPhoneAutoSyncNow: () => ipcRenderer.invoke('phone-link:autosync-now'),
+
+  // 电脑锁屏壁纸（位于环境音封面层之下；图片/渐变）
+  getLockWallpaper: () => ipcRenderer.invoke('get-lock-wallpaper'),
+  pickLockWallpaper: () => ipcRenderer.invoke('pick-lock-wallpaper'),
+  clearLockWallpaper: () => ipcRenderer.invoke('clear-lock-wallpaper'),
+  onLockWallpaperChanged: (callback) => {
+    ipcRenderer.on('lock-wallpaper-changed', (event, wp) => callback(wp));
+  },
 
   // 数据备份 / 导入
   exportAllData: (opts) => ipcRenderer.invoke('export-all-data', opts),

@@ -61,6 +61,14 @@ module.exports = {
     code: '',                // 手机端「连接码」（App 设置页可见）
     lockPhoneWithPc: true,   // 电脑进入锁屏时同步锁定手机
     lockPcWithPhone: true,   // 手机处于锁定时电脑跟随进入遮罩
-    syncRulesOnSave: true    // 保存电脑锁屏时段时自动推送到手机
+    syncRulesOnSave: true,   // 保存电脑锁屏时段时自动推送到手机
+    // 自动同步：每天到点自动执行（时间自己填，24 小时制 HH:MM，可多个，如 ['07:30', '12:30', '22:00']）
+    autoSync: {
+      enabled: false,
+      times: [],
+      rules: true,           // 推送电脑锁屏时段到手机
+      wallpaper: 'pull',     // 壁纸自动同步方向：'pull' 手机→电脑 | 'push' 电脑→手机 | 'off' 不同步
+      report: false          // 拉取手机近 7 天使用报告（保存到用户数据目录 phone-report-latest.json）
+    }
   }
 }

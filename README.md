@@ -130,7 +130,7 @@ npm run dist
 与安卓端 `FocusLocker`（`com.lockforce.prototype`，包内自带局域网 HTTP 服务 `WebConfigServer`，默认端口 `18765`）互联，**不需要服务器/账号，同一 Wi-Fi 即可**。
 
 ### 使用方法
-1. 手机安装安卓端 FocusLocker（含 LAN API 的 2.1.0+），打开 App →「设置」→ 开启「网页设置」，记下页面显示的 `IP:18765`（如 `192.168.1.87:18765`）和 6 位「连接码」；
+1. 手机安装安卓端 FocusLocker（含 LAN API 2 的 2.2.0+），打开 App →「设置」→ 开启「网页设置」，记下页面显示的 `IP:18765`（如 `192.168.1.87:18765`）和 6 位「连接码」；
 2. 电脑端在「设置 → 配置编辑 → 手机联动」填写手机 IP、端口（默认 18765）、连接码，勾选「启用手机联动」并保存配置（也可直接写 `config.js` 的 `phoneLink` 字段，见下）；
 3. 保存后即时生效：设置页的「测试连接」可立即校验手机可达与连接码是否正确。
 
@@ -142,20 +142,32 @@ npm run dist
     code: '',                // 手机端「连接码」
     lockPhoneWithPc: true,   // 电脑进入锁屏时同步锁定手机（分钟数按当前时段剩余/延长估算，兜底 60 分钟）
     lockPcWithPhone: true,   // 手机处于锁定时电脑跟随进入遮罩
-    syncRulesOnSave: true    // 保存电脑锁屏时段时自动推送到手机（每天生效、一般模式）
+    syncRulesOnSave: true,   // 保存电脑锁屏时段时自动推送到手机（每天生效、一般模式）
+    autoSync: {              // 自动同步：每天到点自动执行（时间自己填，24 小时制 HH:MM，可多个）
+      enabled: false,
+      times: [],             // 例如 ['07:30', '12:30', '22:00']
+      rules: true,           // 推送电脑锁屏时段到手机
+      wallpaper: 'pull',     // 壁纸自动同步方向：'pull' 手机→电脑 | 'push' 电脑→手机 | 'off' 不同步
+      report: false          // 拉取手机近 7 天使用报告（保存到用户数据目录 phone-report-latest.json）
+    }
   }
 ```
 
 ### 能力
 | 方向 | 说明 |
 |---|---|
-| 电脑锁屏 → 手机锁定 | 电脑进入遮罩时调用手机 `POST /api/lock`，电脑解锁/退出时调用 `POST /api/unlock`（仅解锁由电脑触发的那次锁定）；手机端显示"局域网远程锁定" |
-| 手机锁定 → 电脑遮罩 | 桌面端每 3 秒轮询手机 `GET /api/status`，手机处于锁定状态（含手动锁机/定时锁定）时电脑进入遮罩；手机解锁后恢复 |
+| 电脑锁屏 → 手机锁定（计划内/计划外） | 电脑进入遮罩（定时时段、每日任务未达标保持锁定、手动「快速模式」1 小时）时调用手机 `POST /api/lock`，来源记为 `pc`；电脑解锁/退出时调用 `POST /api/unlock` 且带 `onlySource:'pc'`，**只回收电脑自己下发的锁**。手机若已自行锁定（时段计划/手动专注/远程指令）则电脑不再覆盖，解锁时也不会动它 |
+| 手机锁定 → 电脑遮罩（计划内/计划外） | 桌面端每 3 秒轮询手机 `GET /api/status`，只要手机锁定来源不是 `pc`（时段计划 `schedule` / 手动专注 `manual` / 远程指令 `remote`），电脑就跟随进入遮罩；手机解锁后恢复。电脑跟随手机时不反向再给手机发锁，避免回环 |
+| 延长同步 | 电脑「延长锁屏 N 分钟」时若手机上的锁是电脑下发的 `pc` 锁，会同步延期（`force` 重新下发新时长）；手机自己的锁不受影响 |
 | 时段同步 | 电脑 `timeRanges` → 手机规则（每天生效/一般模式）覆盖推送；手机规则 → 电脑时段（仅收录「每天生效 + 未指定日期 + 未停用 + 不跨零点」的规则）；设置页随时手动推送/拉取 |
+| 锁屏壁纸同步（双向） | 手机锁屏背景（自定义图片 / 6 套预设渐变 / 暗化 0~90%）与电脑锁屏壁纸层互通：手机→电脑拉取（图片存 `dataDir/lock-wallpaper.jpg`，渐变存起止色）；电脑→手机推送（图片自动压到 ≤1440px JPEG 88）。电脑壁纸层在**环境音背景图（封面层）之下**，播放环境音时封面仍叠加在壁纸之上，两者互不替代 |
+| 手机远程锁机 | 设置页「立即锁手机 N 分钟」（来源 `remote`，不覆盖手机已有锁）/「解锁手机」；「立即锁电脑 1 小时（联动手机）」触发快速锁屏并联动手机 |
+| 手机使用报告 | 设置页「拉取近 7 天报告」经 `GET /api/report` 拉取并展示摘要，同时保存到 `dataDir/phone-report-latest.json` |
+| 自动同步 | 设置页可启用自动同步并自己填写时间（如 `07:30, 12:30, 22:00`），到点自动执行勾选的内容（时段规则推送 / 壁纸单向同步 / 手机报告），结果显示在设置页 |
 | 安全 | 所有 `/api/*`（除 `/api/ping`）需请求头 `X-LF-Code: <连接码>`；连接码等同于手机控制口令，勿外泄；手机端未开启网页设置或不同 Wi-Fi 时桌面端只提示离线、不阻塞本地锁屏 |
 
 ### 手机端 LAN API（供二次开发 / 排障）
-`http://<手机IP>:18765`：`GET /api/ping`（无需鉴权）、`GET /api/status`、`GET|POST /api/rules`、`POST /api/lock`（`{minutes,mode,reason}`，`minutes=0` 表示持续到解锁）、`POST /api/unlock`、`GET /api/report?days=7`（整合 JSON 报表，`days` 1/7/30 或任意天数）。
+`http://<手机IP>:18765`：`GET /api/ping`（无需鉴权）、`GET /api/status`（含 `lockSource`/`outOfPlan`/`planned`/`lockedByPc`）、`GET|POST /api/rules`、`POST /api/lock`（`{minutes,mode,reason,source,force}`，`minutes=0` 表示持续到解锁；`source` 取 `pc`/`remote`；已锁定时默认返回 `skipped:"already_locked"` 不覆盖，`force:true` 才强制替换）、`POST /api/unlock`（可带 `onlySource:"pc"` 只解除该来源的锁，来源不符返回 `skipped:"source_mismatch"`）、`GET|POST /api/wallpaper`（`GET` 返回 `{type,dim,hasImage,image?,presetIndex?,presetName?,top?,bottom?}`；`POST {type,dim?,image?(base64),clearImage?}`，type：0 默认 / 1 自定义图片 / 2..7 预设渐变）、`GET /api/report?days=7`（整合 JSON 报表，`days` 1/7/30 或任意天数）。
 
 ### 网站使用时长统计口径（顺带修复）
 旧实现只要 `visibleSiteId` 存在就每 10 秒 +10 秒，关闭网站面板/切到对话或设置页/窗口失焦或最小化/系统锁屏后仍会继续给"最后停留的网站"累计时长。现改为按实际计时段累计：仅当**网站面板真实可见（现代布局 `siteViewActive`+面板尺寸有效；经典布局右侧常驻）且窗口可见、未最小化、处于焦点、系统未锁屏、300 秒内有键鼠输入**时才计时；面板开关、窗口失焦/最小化/隐藏、系统锁屏/休眠时立即结算停表，恢复后继续。

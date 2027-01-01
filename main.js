@@ -1,4 +1,4 @@
-const { app, BrowserWindow, BrowserView, ipcMain, globalShortcut, screen, dialog, session, shell, powerMonitor } = require('electron');
+const { app, BrowserWindow, BrowserView, ipcMain, globalShortcut, screen, dialog, session, shell, powerMonitor, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { exec, execSync, spawn } = require('child_process');
@@ -7,7 +7,7 @@ const https = require('https');
 const { getBaseDir, getDataDir, loadAppConfig, saveConfigPatch, loadRawConfig, normalizeDailyTasks } = require('./main/config');
 const { importUserScript, injectUserScripts, loadCrxExtensions, loadUserScripts, loadExtensionSettings, saveExtensionSettings, installExtensionFile, installExtensionDir, importUserStyle, loadUserStyles, injectUserStyles, listUserStylesMeta, saveUserStyleVarOverrides, toggleUserStyle, deleteUserStyle, compileUserStyle, promoteImportant, equivalentKeys } = require('./main/extensions');
 const { MicaBrowserWindow } = require('mica-electron');
-const { PhoneLink, normalizePhoneConfig, pcRangesToPhoneRules, phoneRulesToPcRanges } = require('./main/phoneLink');
+const { PhoneLink, normalizePhoneConfig, pcRangesToPhoneRules, phoneRulesToPcRanges, shouldFollowPhoneLock, decidePcLockPush, decidePcUnlockPush, parseSyncTimesInput, dueAutoSyncTimes, normalizeAutoSync } = require('./main/phoneLink');
 const BROWSER_VIEW_PARTITION = 'persist:focus-locker-browser-views';
 
 // 右侧通知中心拖拽手柄预留宽度（px）：仅经典布局（左右分栏）的 BrowserView 右侧留出此宽度，
@@ -218,6 +218,12 @@ let phoneLink = null;
 let phoneLinkCfg = normalizePhoneConfig(null);
 let phoneForcedLock = false;   // 手机处于锁定状态 → 电脑进入遮罩（锁电脑）
 let phoneLockedByPc = false;   // 当前手机锁定是否由电脑端触发（决定电脑解锁时要不要解锁手机）
+// 锁屏壁纸（电脑锁屏背景层）：图片/元数据存 dataDir，图层位于环境音封面层之下（环境音背景播放时仍然叠加显示）
+const LOCK_WALLPAPER_META_FILE = path.join(dataDir, 'lock-wallpaper.json');
+const LOCK_WALLPAPER_IMAGE_FILE = path.join(dataDir, 'lock-wallpaper.jpg');
+let phoneAutoSyncTimer = null;
+let phoneAutoSyncLastKey = '';
+let lastAutoSyncResult = null; // { at, trigger, ok, lines[] }
 
 // ===== 设置页的「预览锁屏」：15 秒全屏预览，仅视觉展示，不执行任何真实锁定/看门狗/手机联动 =====
 const LOCK_PREVIEW_SECONDS = 15;
@@ -1392,6 +1398,8 @@ function extendLockTime(minutes) {
   }, 1000);
   checkTimeAndToggle();
   logToFile('INFO', '锁屏延长', { minutes, until: new Date(extendedUntil).toISOString() });
+  // 手机联动：延长电脑锁屏后同步延长手机上的电脑联动锁
+  try { resyncPcLockDurationToPhone(); } catch (e) { /* ignore */ }
   return true;
 }
 
@@ -2993,10 +3001,14 @@ function initSiteUsageGuards() {
 }
 
 // ========== 手机联动（局域网）==========
+function phoneLinkStatusPayload() {
+  if (!phoneLink) return null;
+  return Object.assign({}, phoneLink.getSnapshot(), { autoSyncLast: lastAutoSyncResult });
+}
 function broadcastPhoneLinkStatus() {
   try {
     if (overlayWin && !overlayWin.isDestroyed()) {
-      overlayWin.webContents.send('phone-link-status', phoneLink ? phoneLink.getSnapshot() : null);
+      overlayWin.webContents.send('phone-link-status', phoneLinkStatusPayload());
     }
   } catch (e) { /* ignore */ }
 }
@@ -3009,11 +3021,22 @@ function initPhoneLink() {
     if (!phoneLink) {
       phoneLink = new PhoneLink(cfg);
       phoneLink.onPhoneStatus = (locked, st, meta) => {
-        // 手机锁定 → 电脑跟随进入遮罩；手机解锁 → 释放联动锁
-        const want = !!(locked && phoneLink && phoneLink.cfg.enabled && phoneLink.cfg.lockPcWithPhone && !isSettingsMode);
+        // 手机锁定 → 电脑跟随进入遮罩；手机解锁 → 释放联动锁。
+        // 只跟随手机侧自己发起的锁定（时段计划 / 手动专注 / 远程指令）；电脑自己下发的 pc 来源锁不回头触发，避免回环与归属误判
+        const want = !!(shouldFollowPhoneLock({
+          enabled: !!(phoneLink && phoneLink.cfg.enabled),
+          lockPcWithPhone: !!(phoneLink && phoneLink.cfg.lockPcWithPhone),
+          locked: !!locked,
+          phoneLockedByPc,
+          phoneStatus: st
+        }) && !isSettingsMode);
         if (want !== phoneForcedLock) {
           phoneForcedLock = want;
-          logToFile('INFO', '手机联动：手机锁定状态变化 → phoneForcedLock=' + want, { phoneLocked: locked });
+          logToFile('INFO', '手机联动：手机锁定状态变化 → phoneForcedLock=' + want, {
+            phoneLocked: locked,
+            lockSource: (st && st.lockSource) || '',
+            lockReason: (st && st.lockReason) || ''
+          });
           try { checkTimeAndToggle(); } catch (e) { /* ignore */ }
         }
         broadcastPhoneLinkStatus();
@@ -3027,6 +3050,7 @@ function initPhoneLink() {
     }
     if (cfg.enabled && cfg.host) phoneLink.startPolling(3000);
     else phoneLink.stopPolling();
+    schedulePhoneAutoSync(cfg);
     broadcastPhoneLinkStatus();
   } catch (e) {
     logToFile('WARN', '手机联动初始化失败', e.message);
@@ -3049,7 +3073,7 @@ function estimatePcLockRemainMinutes() {
   return best > 0 ? Math.max(1, best) : 60;
 }
 
-/** 电脑锁屏开始/结束 → 通知手机锁定/解锁（仅当启用 lockPhoneWithPc 且手机可达）。 */
+/** 电脑锁屏开始/结束 → 通知手机锁定/解锁（只操作电脑自己下发的 pc 来源锁，不覆盖/不释放手机自己的锁）。 */
 function syncPcLockToPhone(pcLocked) {
   try {
     if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host) {
@@ -3057,16 +3081,32 @@ function syncPcLockToPhone(pcLocked) {
       return;
     }
     if (!phoneLink.cfg.lockPhoneWithPc) {
-      phoneLockedByPc = false;
+      if (!pcLocked) phoneLockedByPc = false;
       return;
     }
     if (pcLocked) {
-      if (!phoneLink.reachable) return;
-      const minutes = estimatePcLockRemainMinutes();
-      phoneLink.lockPhone({ minutes, mode: 'normal', reason: '电脑端 FocusLocker 锁屏联动' }).then((r) => {
-        if (r && r.ok) {
+      const decision = decidePcLockPush({
+        phoneForcedLock,
+        reachable: !!phoneLink.reachable,
+        phoneStatus: phoneLink.phoneStatus
+      });
+      if (!decision.push) {
+        if (decision.adopt) {
           phoneLockedByPc = true;
-          logToFile('INFO', '手机联动：已通知手机锁定', { minutes });
+          logToFile('INFO', '手机联动：手机当前已是电脑联动锁（pc），接管归属，随电脑解锁回收');
+        } else {
+          phoneLockedByPc = false;
+          logToFile('INFO', '手机联动：本次电脑锁屏不下发手机锁定', { reason: decision.reason });
+        }
+        broadcastPhoneLinkStatus();
+        return;
+      }
+      const minutes = estimatePcLockRemainMinutes();
+      phoneLink.lockPhone({ minutes, mode: 'normal', reason: '电脑端 FocusLocker 锁屏联动', source: 'pc' }).then((r) => {
+        if (r && r.ok) {
+          const skipped = r.json && r.json.skipped;
+          phoneLockedByPc = !skipped;
+          logToFile('INFO', skipped ? '手机联动：手机已自行锁定，未覆盖手机自己的锁' : '手机联动：已通知手机锁定', { minutes, skipped: skipped || '' });
         } else {
           phoneLockedByPc = false;
           logToFile('WARN', '手机联动：通知手机锁定失败 ' + ((r && r.error) || ''));
@@ -3074,16 +3114,273 @@ function syncPcLockToPhone(pcLocked) {
         broadcastPhoneLinkStatus();
       }).catch(() => { phoneLockedByPc = false; });
     } else {
-      if (!phoneLockedByPc) return;
+      const decision = decidePcUnlockPush({ phoneLockedByPc });
+      if (!decision.push) {
+        phoneLockedByPc = false;
+        const st = phoneLink.phoneStatus;
+        if (st && st.locked) {
+          logToFile('INFO', '手机联动：电脑解锁，但手机当前锁不是电脑下发的，保持不动', { lockSource: st.lockSource || '' });
+        }
+        return;
+      }
       phoneLockedByPc = false;
       phoneLink.unlockPhone().then((r) => {
-        logToFile(r && r.ok ? 'INFO' : 'WARN', '手机联动：通知手机解锁 ' + (r && r.ok ? '成功' : ((r && r.error) || '失败')));
+        if (r && r.ok) {
+          const skipped = r.json && r.json.skipped;
+          logToFile('INFO', skipped ? ('手机联动：未解锁手机（' + skipped + '），保留手机自己的锁定') : '手机联动：已通知手机解锁');
+        } else {
+          logToFile('WARN', '手机联动：通知手机解锁失败 ' + ((r && r.error) || '失败'));
+        }
         broadcastPhoneLinkStatus();
       }).catch(() => {});
     }
   } catch (e) {
     logToFile('WARN', '手机联动同步失败', e.message);
   }
+}
+
+/** 电脑延长锁屏后，把手机上的电脑联动锁同步延期（只延期电脑自己下发的 pc 锁，不动手机自己的锁）。 */
+function resyncPcLockDurationToPhone() {
+  try {
+    if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host || !phoneLink.cfg.lockPhoneWithPc) return;
+    const st = phoneLink.phoneStatus || {};
+    const owned = phoneLockedByPc || (st.locked && st.lockSource === 'pc');
+    if (!owned || !phoneLink.reachable) return;
+    const minutes = estimatePcLockRemainMinutes();
+    phoneLink.lockPhone({ minutes, mode: 'normal', reason: '电脑端 FocusLocker 锁屏联动（已延长）', source: 'pc', force: true }).then((r) => {
+      if (r && r.ok) {
+        phoneLockedByPc = true;
+        logToFile('INFO', '手机联动：电脑延长锁屏，已同步延长手机联动锁', { minutes });
+      } else {
+        logToFile('WARN', '手机联动：同步延长手机锁定失败 ' + ((r && r.error) || ''));
+      }
+      broadcastPhoneLinkStatus();
+    }).catch(() => {});
+  } catch (e) { logToFile('WARN', '手机联动延长期同步失败', e.message); }
+}
+
+// ========== 锁屏壁纸（电脑锁屏背景层）==========
+function loadLockWallpaperMeta() {
+  try {
+    if (fs.existsSync(LOCK_WALLPAPER_META_FILE)) {
+      const m = JSON.parse(fs.readFileSync(LOCK_WALLPAPER_META_FILE, 'utf-8'));
+      if (m && typeof m === 'object') return m;
+    }
+  } catch (e) { logToFile('WARN', '读取锁屏壁纸配置失败', e.message); }
+  return { type: 'none', dim: 45, updatedAt: 0, source: '' };
+}
+function saveLockWallpaperMeta(meta) {
+  try { fs.writeFileSync(LOCK_WALLPAPER_META_FILE, JSON.stringify(meta, null, 2), 'utf-8'); }
+  catch (e) { logToFile('WARN', '写入锁屏壁纸配置失败', e.message); }
+}
+function removeLockWallpaperImage() {
+  try { if (fs.existsSync(LOCK_WALLPAPER_IMAGE_FILE)) fs.unlinkSync(LOCK_WALLPAPER_IMAGE_FILE); } catch (e) { /* ignore */ }
+}
+/** 渲染层可直接使用的锁屏壁纸数据：图片转 data URL；渐变返回起止色；none 表示不显示壁纸层。 */
+function getLockWallpaperPayload() {
+  const meta = loadLockWallpaperMeta();
+  if (meta.type === 'image' && fs.existsSync(LOCK_WALLPAPER_IMAGE_FILE)) {
+    try {
+      const b64 = fs.readFileSync(LOCK_WALLPAPER_IMAGE_FILE).toString('base64');
+      return {
+        type: 'image',
+        dim: Math.max(0, Math.min(90, Number(meta.dim) || 0)),
+        dataUrl: 'data:image/jpeg;base64,' + b64,
+        name: meta.name || '图片',
+        source: meta.source || '',
+        updatedAt: meta.updatedAt || 0
+      };
+    } catch (e) { logToFile('WARN', '读取锁屏壁纸图片失败', e.message); }
+  }
+  if (meta.type === 'gradient' && meta.top && meta.bottom) {
+    return {
+      type: 'gradient', dim: 0, top: meta.top, bottom: meta.bottom, name: meta.name || '渐变',
+      presetIndex: Number.isFinite(Number(meta.presetIndex)) ? Number(meta.presetIndex) : null,
+      source: meta.source || '', updatedAt: meta.updatedAt || 0
+    };
+  }
+  return { type: 'none', dim: 45, updatedAt: meta.updatedAt || 0, source: meta.source || '' };
+}
+function broadcastLockWallpaper() {
+  try {
+    const wp = getLockWallpaperPayload();
+    if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('lock-wallpaper-changed', wp);
+  } catch (e) { /* ignore */ }
+}
+function wallpaperTypeLabel(applied) {
+  return applied === 'image' ? '自定义图片' : (applied === 'gradient' ? '预设渐变' : '默认背景');
+}
+
+/** 把电脑端锁屏壁纸推送到手机（图片 → type=1 base64 JPEG；渐变 → type=2+预设序号）。 */
+async function pushPcWallpaperInternal() {
+  if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host) return { ok: false, error: '请先启用手机联动并填写手机 IP/连接码' };
+  const meta = loadLockWallpaperMeta();
+  let payload = null;
+  if (meta.type === 'image' && fs.existsSync(LOCK_WALLPAPER_IMAGE_FILE)) {
+    payload = {
+      type: 1,
+      dim: Math.max(0, Math.min(90, Number(meta.dim) || 0)),
+      image: fs.readFileSync(LOCK_WALLPAPER_IMAGE_FILE).toString('base64')
+    };
+  } else if (meta.type === 'gradient' && Number.isFinite(Number(meta.presetIndex))) {
+    payload = { type: 2 + Math.max(0, Math.min(5, Number(meta.presetIndex))) };
+  }
+  if (!payload) return { ok: false, error: '电脑端尚未设置锁屏壁纸（先选择图片或从手机拉取）' };
+  const r = await phoneLink.pushWallpaper(payload);
+  broadcastPhoneLinkStatus();
+  const json = r && r.json;
+  if (r && r.ok && json && json.ok !== false) {
+    logToFile('INFO', '手机联动：已推送锁屏壁纸到手机', { type: payload.type });
+    return { ok: true, type: json.type, dim: json.dim, applied: payload.type === 1 ? 'image' : 'gradient' };
+  }
+  return { ok: false, error: (r && (r.error || (json && json.err))) || '推送壁纸失败' };
+}
+
+/** 从手机拉取锁屏壁纸并应用到电脑（手机为默认背景时清空电脑壁纸）。 */
+async function pullPhoneWallpaperInternal() {
+  if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host) return { ok: false, error: '请先启用手机联动并填写手机 IP/连接码' };
+  const r = await phoneLink.fetchWallpaper();
+  const j = r && r.json;
+  if (!r || !r.ok || !j || j.ok === false) {
+    return { ok: false, error: (r && (r.error || (j && j.err))) || '拉取手机壁纸失败' };
+  }
+  const nowTs = Date.now();
+  let applied = 'none';
+  if (Number(j.type) === 1 && j.image) {
+    const buf = Buffer.from(String(j.image), 'base64');
+    if (!buf.length) return { ok: false, error: '手机返回的壁纸图片为空' };
+    fs.writeFileSync(LOCK_WALLPAPER_IMAGE_FILE, buf);
+    saveLockWallpaperMeta({ type: 'image', dim: Math.max(0, Math.min(90, Number(j.dim) || 0)), name: '手机壁纸.jpg', updatedAt: nowTs, source: 'phone' });
+    applied = 'image';
+  } else if (Number(j.type) >= 2) {
+    const idx = Math.max(0, Math.min(5, Number(j.type) - 2));
+    saveLockWallpaperMeta({
+      type: 'gradient', dim: 0, presetIndex: idx, name: j.presetName || ('预设渐变 ' + (idx + 1)),
+      top: j.top || '#070A10', bottom: j.bottom || '#131B2E', updatedAt: nowTs, source: 'phone'
+    });
+    applied = 'gradient';
+  } else {
+    removeLockWallpaperImage();
+    saveLockWallpaperMeta({ type: 'none', dim: 45, updatedAt: nowTs, source: 'phone' });
+    applied = 'none';
+  }
+  logToFile('INFO', '手机联动：已从手机拉取锁屏壁纸', { applied, phoneType: j.type, preset: j.presetName || '' });
+  broadcastLockWallpaper();
+  return { ok: true, applied, wallpaper: getLockWallpaperPayload() };
+}
+
+function buildPhoneReportSummary(rep, days) {
+  const out = [];
+  const range = rep.range || {};
+  const summary = rep.summary || {};
+  out.push('范围：' + (range.label || ('近 ' + days + ' 天')) + (range.fromDate && range.toDate ? '（' + range.fromDate + ' ~ ' + range.toDate + '）' : ''));
+  const daily = Array.isArray(rep.rangeDaily) ? rep.rangeDaily : [];
+  if (daily.length) {
+    let totalMin = 0;
+    for (const d of daily) totalMin += Number(d.totalMinutes) || 0;
+    out.push('合计使用：' + Math.round(totalMin) + ' 分钟 · 日均 ' + Math.round(totalMin / Math.max(1, daily.length)) + ' 分钟');
+  } else if (Array.isArray(rep.dailyUsage) && rep.dailyUsage.length) {
+    let s = 0;
+    for (const a of rep.dailyUsage) s += Number(a.minutes) || 0;
+    out.push('合计使用：' + Math.round(s) + ' 分钟');
+  }
+  const apps = Array.isArray(rep.dailyUsage) ? rep.dailyUsage.slice(0, 5) : [];
+  if (apps.length) out.push('使用最多：' + apps.map(a => (a.app || a.package || '?') + ' ' + Math.round(Number(a.minutes) || 0) + ' 分').join('、'));
+  out.push('前台会话：' + (Array.isArray(rep.sessions) ? rep.sessions.length : 0) + ' 条 · 临时退出：' + (Array.isArray(rep.earlyExits) ? rep.earlyExits.length : 0) + ' 次');
+  const aiCount = summary.aiUseCount != null ? summary.aiUseCount : (Array.isArray(rep.aiReflections) ? rep.aiReflections.length : 0);
+  out.push('AI 使用登记：' + aiCount + ' 次 · 延长 ' + (summary.extendCount || 0) + ' 次 · 延迟 ' + (summary.snoozeCount || 0) + ' 次');
+  const pc = rep.aiPurposeCounts || {};
+  const pcKeys = Object.keys(pc);
+  if (pcKeys.length) out.push('AI 用途：' + pcKeys.map(k => k + ' ' + pc[k]).join('、'));
+  if (rep.device) out.push('设备：' + rep.device);
+  if (rep.exportedAt) out.push('手机生成时间：' + rep.exportedAt);
+  return out;
+}
+
+/** 拉取手机使用报告（days 天）并保存到 dataDir/phone-report-latest.json，返回摘要文本行。 */
+async function pullPhoneReportInternal(days) {
+  if (!phoneLink || !phoneLink.cfg.host) return { ok: false, error: '请先填写手机 IP/连接码' };
+  const d = Math.max(1, Math.min(90, parseInt(days, 10) || 7));
+  const r = await phoneLink.fetchReport(d);
+  if (!r || !r.ok || !r.json) return { ok: false, error: (r && r.error) || '拉取手机报告失败' };
+  const rep = r.json;
+  if (rep.ok === false) return { ok: false, error: rep.err || rep.error || '手机端生成报告失败' };
+  const outPath = path.join(dataDir, 'phone-report-latest.json');
+  try { fs.writeFileSync(outPath, JSON.stringify(rep, null, 2), 'utf-8'); } catch (e) { logToFile('WARN', '保存手机报告失败', e.message); }
+  const lines = buildPhoneReportSummary(rep, d);
+  logToFile('INFO', '手机联动：已拉取手机使用报告', { days: d, bytes: r.text ? r.text.length : 0, path: outPath });
+  return { ok: true, days: d, lines, path: outPath, fetchedAt: Date.now() };
+}
+
+// ========== 手机联动 · 自动同步（时间点由用户填写）==========
+function schedulePhoneAutoSync(cfg) {
+  try {
+    if (phoneAutoSyncTimer) { clearInterval(phoneAutoSyncTimer); phoneAutoSyncTimer = null; }
+    phoneAutoSyncLastKey = '';
+    const auto = cfg && cfg.autoSync;
+    if (!auto || !auto.enabled || !Array.isArray(auto.times) || !auto.times.length) return;
+    phoneAutoSyncTimer = setInterval(checkPhoneAutoSyncDue, 15000);
+    logToFile('INFO', '手机联动：自动同步已启用', { times: auto.times, wallpaper: auto.wallpaper, rules: auto.rules, report: auto.report });
+  } catch (e) { logToFile('WARN', '自动同步调度失败', e.message); }
+}
+function checkPhoneAutoSyncDue() {
+  try {
+    if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host) return;
+    const auto = phoneLink.cfg.autoSync;
+    if (!auto || !auto.enabled) return;
+    const now = new Date();
+    const hits = dueAutoSyncTimes(auto.times, now);
+    if (!hits.length) return;
+    const runKey = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0') + ' ' + hits[0];
+    if (phoneAutoSyncLastKey === runKey) return;
+    phoneAutoSyncLastKey = runKey;
+    runPhoneAutoSync('定时 ' + hits[0]).catch((e) => logToFile('WARN', '自动同步异常', e.message));
+  } catch (e) { /* ignore */ }
+}
+async function runPhoneAutoSync(triggerLabel) {
+  const nowTs = Date.now();
+  if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host) {
+    lastAutoSyncResult = { at: nowTs, trigger: triggerLabel, ok: false, lines: ['手机联动未启用或未填写手机 IP'] };
+    broadcastPhoneLinkStatus();
+    return lastAutoSyncResult;
+  }
+  // 先刷新一次手机状态，确保基于最新的锁定/壁纸状态
+  try { await phoneLink.pollOnce(); } catch (e) { /* ignore */ }
+  const auto = phoneLink.cfg.autoSync || {};
+  const rows = [];
+  if (auto.rules) {
+    try {
+      const rules = pcRangesToPhoneRules(timeRanges);
+      if (!rules.length) rows.push({ name: '时段规则', ok: false, message: '电脑端没有有效锁屏时段可同步' });
+      else {
+        const r = await phoneLink.pushPcRanges(timeRanges);
+        rows.push({ name: '时段规则', ok: !!(r && r.ok), message: r && r.ok ? ('已推送 ' + rules.length + ' 条时段到手机') : ((r && r.error) || '推送失败') });
+      }
+    } catch (e) { rows.push({ name: '时段规则', ok: false, message: e.message }); }
+  }
+  if (auto.wallpaper === 'pull') {
+    try {
+      const r = await pullPhoneWallpaperInternal();
+      rows.push({ name: '壁纸（手机→电脑）', ok: !!r.ok, message: r.ok ? ('已拉取：' + wallpaperTypeLabel(r.applied)) : r.error });
+    } catch (e) { rows.push({ name: '壁纸（手机→电脑）', ok: false, message: e.message }); }
+  } else if (auto.wallpaper === 'push') {
+    try {
+      const r = await pushPcWallpaperInternal();
+      rows.push({ name: '壁纸（电脑→手机）', ok: !!r.ok, message: r.ok ? '已推送到手机' : r.error });
+    } catch (e) { rows.push({ name: '壁纸（电脑→手机）', ok: false, message: e.message }); }
+  }
+  if (auto.report) {
+    try {
+      const r = await pullPhoneReportInternal(7);
+      rows.push({ name: '使用报告', ok: !!r.ok, message: r.ok ? '近 7 天报告已保存到 phone-report-latest.json' : r.error });
+    } catch (e) { rows.push({ name: '使用报告', ok: false, message: e.message }); }
+  }
+  if (!rows.length) rows.push({ name: '自动同步', ok: false, message: '未勾选任何同步内容' });
+  const ok = rows.every(x => x.ok);
+  lastAutoSyncResult = { at: nowTs, trigger: triggerLabel, ok, lines: rows.map(x => (x.ok ? '✓ ' : '✗ ') + x.name + '：' + x.message) };
+  logToFile(ok ? 'INFO' : 'WARN', '手机联动：自动同步完成' + (ok ? '' : '（存在失败项）'), lastAutoSyncResult);
+  broadcastPhoneLinkStatus();
+  return lastAutoSyncResult;
 }
 // 返回：{ today: { siteId: 秒 }, days: { 'YYYY-MM-DD': { siteId: 秒 } } }（近 7 天）
 function getSiteStatsData() {
@@ -5052,7 +5349,7 @@ ipcMain.handle('save-shortcuts', async (event, shortcuts) => {
 ipcMain.handle('request-emergency-exit', async () => { emergencyExit(); return true; });
 
 // ========== 手机联动 IPC（局域网）==========
-ipcMain.handle('phone-link:status', async () => (phoneLink ? phoneLink.getSnapshot() : null));
+ipcMain.handle('phone-link:status', async () => phoneLinkStatusPayload());
 ipcMain.handle('phone-link:test', async (event, cfg) => {
   try {
     const merged = normalizePhoneConfig(cfg || (phoneLink ? phoneLink.cfg : {}));
@@ -5099,6 +5396,100 @@ ipcMain.handle('phone-link:pull-rules', async () => {
   } catch (e) {
     return { ok: false, error: (e && e.message) || String(e) };
   }
+});
+// 手动远控锁 / 解锁手机（来源记为 remote：计划外远程锁，不会被电脑解锁联动误回收）
+ipcMain.handle('phone-link:lock-phone', async (event, opts) => {
+  try {
+    if (!phoneLink || !phoneLink.cfg.host) return { ok: false, error: '请先填写手机 IP/连接码' };
+    const minutes = Math.max(1, Math.min(1440, parseInt(opts && opts.minutes, 10) || 30));
+    const r = await phoneLink.lockPhone({ minutes, mode: 'normal', reason: (opts && opts.reason) || ('电脑端手动锁定 ' + minutes + ' 分钟'), source: 'remote' });
+    broadcastPhoneLinkStatus();
+    const json = r && r.json;
+    if (r && r.ok && json && json.ok !== false) {
+      const skipped = json.skipped === 'already_locked';
+      return { ok: true, minutes, skipped: json.skipped || '', message: skipped ? '手机已处于锁定状态（未覆盖手机自己的锁）' : ('已通知手机锁定 ' + minutes + ' 分钟') };
+    }
+    return { ok: false, error: (r && (r.error || (json && json.err))) || '锁定手机失败' };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+ipcMain.handle('phone-link:unlock-phone', async () => {
+  try {
+    if (!phoneLink || !phoneLink.cfg.host) return { ok: false, error: '请先填写手机 IP/连接码' };
+    const r = await phoneLink.unlockPhone({ onlySource: false });
+    broadcastPhoneLinkStatus();
+    if (r && r.ok) return { ok: true, message: '已解锁手机' };
+    return { ok: false, error: (r && (r.error || (r.json && r.json.err))) || '解锁手机失败' };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+// 立即快速锁屏（计划外锁机 1 小时，联动手机）：设置页窗口拉起 --quick-start 实例；生产实例内直接延长并进入遮罩
+ipcMain.handle('phone-link:quick-lock-pc', async () => {
+  try {
+    if (!isSettingsMode) {
+      extendLockTime(60);
+      if (!overlayWin) { minimizeAllWindows(); setTimeout(() => createOverlay(), 300); }
+      return { ok: true, mode: 'in-process' };
+    }
+    const exe = app.isPackaged ? app.getPath('exe') : process.execPath;
+    const args = app.isPackaged ? ['--quick-start'] : [path.join(__dirname), '--quick-start'];
+    const child = spawn(exe, args, { detached: true, stdio: 'ignore' });
+    child.unref();
+    logToFile('INFO', '设置页请求快速锁屏：已拉起 --quick-start 实例', { exe, args });
+    return { ok: true, mode: 'spawn' };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+ipcMain.handle('phone-link:push-wallpaper', async () => {
+  try { return await pushPcWallpaperInternal(); }
+  catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+ipcMain.handle('phone-link:pull-wallpaper', async () => {
+  try { return await pullPhoneWallpaperInternal(); }
+  catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+ipcMain.handle('phone-link:pull-report', async (event, opts) => {
+  try { return await pullPhoneReportInternal(opts && opts.days); }
+  catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+ipcMain.handle('phone-link:autosync-now', async () => {
+  try { return await runPhoneAutoSync('手动立即执行'); }
+  catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+// 电脑锁屏壁纸（独立于环境音背景图；播放环境音时封面层叠加在壁纸之上）
+ipcMain.handle('get-lock-wallpaper', async () => getLockWallpaperPayload());
+ipcMain.handle('pick-lock-wallpaper', async () => {
+  try {
+    if (!overlayWin || overlayWin.isDestroyed()) return { ok: false, error: '窗口未就绪' };
+    const result = await showOpenDialogAboveOverlay({
+      title: '选择电脑锁屏壁纸',
+      properties: ['openFile'],
+      filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] }]
+    });
+    if (result.canceled || !result.filePaths || !result.filePaths.length) return { ok: false, canceled: true };
+    const src = result.filePaths[0];
+    const img = nativeImage.createFromPath(src);
+    if (!img || img.isEmpty()) return { ok: false, error: '无法读取该图片文件' };
+    const size = img.getSize();
+    let out = img;
+    const maxDim = 1600;
+    if (Math.max(size.width, size.height) > maxDim) {
+      const scale = maxDim / Math.max(size.width, size.height);
+      out = img.resize({ width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)), quality: 'good' });
+    }
+    const buf = out.toJPEG(86);
+    if (!buf || !buf.length) return { ok: false, error: '图片转换失败' };
+    fs.writeFileSync(LOCK_WALLPAPER_IMAGE_FILE, buf);
+    saveLockWallpaperMeta({ type: 'image', dim: 45, name: path.basename(src), updatedAt: Date.now(), source: 'pc' });
+    logToFile('INFO', '已设置电脑锁屏壁纸', { src, bytes: buf.length, width: out.getSize().width, height: out.getSize().height });
+    broadcastLockWallpaper();
+    return { ok: true, wallpaper: getLockWallpaperPayload() };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+ipcMain.handle('clear-lock-wallpaper', async () => {
+  try {
+    removeLockWallpaperImage();
+    saveLockWallpaperMeta({ type: 'none', dim: 45, updatedAt: Date.now(), source: 'pc' });
+    broadcastLockWallpaper();
+    return { ok: true, wallpaper: getLockWallpaperPayload() };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
 });
 
 // ========== 遮罩内编辑 config.js ==========
@@ -5232,7 +5623,20 @@ ipcMain.handle('save-config-from-edit', async (event, data) => {
         code: String(pl.code || '').trim(),
         lockPhoneWithPc: pl.lockPhoneWithPc !== false,
         lockPcWithPhone: pl.lockPcWithPhone !== false,
-        syncRulesOnSave: pl.syncRulesOnSave !== false
+        syncRulesOnSave: pl.syncRulesOnSave !== false,
+        autoSync: (function () {
+          const a = (pl.autoSync && typeof pl.autoSync === 'object') ? pl.autoSync : {};
+          const parsed = parseSyncTimesInput(Array.isArray(a.times) ? a.times.join(',') : (a.times || ''));
+          if (parsed.invalid.length) errors.push(`自动同步时间格式错误：${parsed.invalid.join('、')}（应为 24 小时制 HH:MM，多个用逗号分隔）`);
+          if (a.enabled && !parsed.times.length && !parsed.invalid.length) errors.push('已启用自动同步，但还没有填写同步时间（如 07:30, 22:00）');
+          return {
+            enabled: !!a.enabled,
+            times: parsed.times,
+            rules: a.rules !== false,
+            wallpaper: normalizeAutoSync(a).wallpaper,
+            report: !!a.report
+          };
+        })()
       };
     }
     if (errors.length > 0) return { success: false, errors };
