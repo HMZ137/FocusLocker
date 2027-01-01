@@ -223,6 +223,15 @@ contextBridge.exposeInMainWorld('utils', {
   getConfigForEdit: () => ipcRenderer.invoke('get-config-for-edit'),
   saveConfigFromEdit: (cfg) => ipcRenderer.invoke('save-config-from-edit', cfg),
 
+  // 手机联动（局域网 · Android 端 FocusLocker）
+  getPhoneLinkStatus: () => ipcRenderer.invoke('phone-link:status'),
+  testPhoneLink: (cfg) => ipcRenderer.invoke('phone-link:test', cfg),
+  syncPhoneRules: () => ipcRenderer.invoke('phone-link:sync-rules'),
+  pullPhoneRules: () => ipcRenderer.invoke('phone-link:pull-rules'),
+  onPhoneLinkStatus: (callback) => {
+    ipcRenderer.on('phone-link-status', (event, snapshot) => callback(snapshot));
+  },
+
   // 数据备份 / 导入
   exportAllData: (opts) => ipcRenderer.invoke('export-all-data', opts),
   importAllData: () => ipcRenderer.invoke('import-all-data'),

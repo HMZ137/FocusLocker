@@ -50,5 +50,17 @@ module.exports = {
   instantModeEnabled: false,
 
   // 看门狗守护进程（防止结束进程绕过锁屏）—— 生产建议保持 true
-  guardEnabled: true
+  guardEnabled: true,
+
+  // 手机联动（《FocusLocker》安卓端 · 局域网互联，无需服务器）
+  // 需要手机端 App「设置 → 开启网页设置」，并把下面 host 填成手机显示的 IP（同一 Wi-Fi）
+  phoneLink: {
+    enabled: false,          // 是否启用手机联动
+    host: '',                // 手机 IP，例如 192.168.1.23
+    port: 18765,             // 手机端局域网服务端口（默认 18765）
+    code: '',                // 手机端「连接码」（App 设置页可见）
+    lockPhoneWithPc: true,   // 电脑进入锁屏时同步锁定手机
+    lockPcWithPhone: true,   // 手机处于锁定时电脑跟随进入遮罩
+    syncRulesOnSave: true    // 保存电脑锁屏时段时自动推送到手机
+  }
 }

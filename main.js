@@ -1,4 +1,4 @@
-const { app, BrowserWindow, BrowserView, ipcMain, globalShortcut, screen, dialog, session, shell } = require('electron');
+const { app, BrowserWindow, BrowserView, ipcMain, globalShortcut, screen, dialog, session, shell, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { exec, execSync, spawn } = require('child_process');
@@ -7,6 +7,7 @@ const https = require('https');
 const { getBaseDir, getDataDir, loadAppConfig, saveConfigPatch, loadRawConfig, normalizeDailyTasks } = require('./main/config');
 const { importUserScript, injectUserScripts, loadCrxExtensions, loadUserScripts, loadExtensionSettings, saveExtensionSettings, installExtensionFile, installExtensionDir, importUserStyle, loadUserStyles, injectUserStyles, listUserStylesMeta, saveUserStyleVarOverrides, toggleUserStyle, deleteUserStyle, compileUserStyle, promoteImportant, equivalentKeys } = require('./main/extensions');
 const { MicaBrowserWindow } = require('mica-electron');
+const { PhoneLink, normalizePhoneConfig, pcRangesToPhoneRules, phoneRulesToPcRanges } = require('./main/phoneLink');
 const BROWSER_VIEW_PARTITION = 'persist:focus-locker-browser-views';
 
 // 右侧通知中心拖拽手柄预留宽度（px）：仅经典布局（左右分栏）的 BrowserView 右侧留出此宽度，
@@ -218,6 +219,16 @@ const SITE_STATS_FILE = path.join(dataDir, 'site-stats.json');
 let siteUsage = {};          // { 'YYYY-MM-DD': { siteId: 秒数 } }
 let siteUsageDate = null;
 let siteUsageTickTimer = null;
+let siteUsageSegStart = 0;       // 当前计时段起点（ms）；0 表示未在计时
+let siteUsageSegSite = null;     // 当前计时段归属的网站 id
+let systemSessionLocked = false; // Windows 锁屏/休眠时暂停网站时长统计
+const SITE_USAGE_IDLE_LIMIT_SEC = 300; // 超过该秒数无键鼠/触摸输入，视为离开网站面板，暂停计时
+
+// ===== 手机联动（局域网 · 桌面端 FocusLocker ↔ Android 端 FocusLocker）=====
+let phoneLink = null;
+let phoneLinkCfg = normalizePhoneConfig(null);
+let phoneForcedLock = false;   // 手机处于锁定状态 → 电脑进入遮罩（锁电脑）
+let phoneLockedByPc = false;   // 当前手机锁定是否由电脑端触发（决定电脑解锁时要不要解锁手机）
 
 let timeRanges = [];
 let userScripts = [];
@@ -1079,6 +1090,7 @@ function getCurrentRangeEnd() {
 let testEnableLockTime = false; // 测试辅助：--test 模式下模拟真实锁屏时段判断（仅测试用）
 function isInLockTime() {
   if ((isTestMode && !testEnableLockTime) || emergencyExited || isEmergencyBreak) return false;
+  if (phoneForcedLock) return true; // 手机端锁定联动：电脑跟随进入遮罩
   const now = Date.now();
   if (emergencyExemptUntil > now) return false; // 紧急退出豁免：本锁屏时段不再自动锁屏
   if (extendedUntil > now) return true;
@@ -2893,6 +2905,9 @@ function switchToNextSite() {
 }
 
 // ========== 网站使用时长统计 ==========
+// 口径：只有「网站面板真实可见 + 窗口可见/未最小化/有焦点 + 系统未锁屏 + 近期有键鼠输入」时才计时；
+// 关闭网站面板（set-site-view false）、切到对话/设置页、窗口失焦、最小化或离开电脑后立即停表，
+// 不再像旧实现那样只要 visibleSiteId 还在就每 10 秒无脑 +10 秒。
 let siteUsageSaveCounter = 0;
 function loadSiteUsage() {
   try {
@@ -2908,26 +2923,182 @@ function saveSiteUsage() {
     fs.writeFileSync(SITE_STATS_FILE, JSON.stringify(siteUsage, null, 2), 'utf-8');
   } catch (e) { logToFile('WARN', '写入网站统计失败', e.message); }
 }
-function siteUsageTick() {
-  const now = todayStr();
-  if (now !== siteUsageDate) {
-    saveSiteUsage(); // 跨天归档
-    siteUsageDate = now;
-    siteUsage[now] = siteUsage[now] || {};
+function isSiteUsageCounting() {
+  try {
+    if (!overlayWin || overlayWin.isDestroyed()) return false;
+    if (systemSessionLocked) return false;
+    if (!visibleSiteId) return false;
+    if (!overlayWin.isVisible() || overlayWin.isMinimized() || !overlayWin.isFocused()) return false;
+    if (layoutMode === 'legacy') {
+      // 经典布局：网站在遮罩右侧常驻显示，只要遮罩窗口满足上述可见/焦点条件即计入
+    } else if (!(siteViewActive && sitePanelBounds && sitePanelBounds.width > 0 && sitePanelBounds.height >= 40)) {
+      // 现代布局：必须真正打开着网站面板
+      return false;
+    }
+    try {
+      if (powerMonitor.getSystemIdleTime() > SITE_USAGE_IDLE_LIMIT_SEC) return false;
+    } catch (e) { /* 取不到空闲时间时不影响计时 */ }
+    return true;
+  } catch (e) {
+    return false;
   }
-  if (!visibleSiteId) return;
-  siteUsage[siteUsageDate][visibleSiteId] = (siteUsage[siteUsageDate][visibleSiteId] || 0) + 10;
-  siteUsageSaveCounter += 1;
-  if (siteUsageSaveCounter % 3 === 0) saveSiteUsage(); // 每 30 秒落盘
+}
+function flushSiteUsageSegment(endMs) {
+  try {
+    if (!siteUsageSegStart || !siteUsageSegSite) return;
+    const end = Math.max(siteUsageSegStart, endMs || Date.now());
+    const deltaSec = Math.round((end - siteUsageSegStart) / 1000);
+    siteUsageSegStart = end;
+    if (deltaSec <= 0) return;
+    const day = todayStr(new Date(end));
+    if (!siteUsage[day]) siteUsage[day] = {};
+    siteUsage[day][siteUsageSegSite] = (siteUsage[day][siteUsageSegSite] || 0) + deltaSec;
+    siteUsageSaveCounter += 1;
+    if (siteUsageSaveCounter % 30 === 0) saveSiteUsage(); // 约每 30 秒落盘一次
+  } catch (e) { /* 统计失败不影响主流程 */ }
+}
+function stopSiteUsageSegment(endMs) {
+  flushSiteUsageSegment(endMs || Date.now());
+  siteUsageSegStart = 0;
+  siteUsageSegSite = null;
+}
+function siteUsageTick() {
+  const nowMs = Date.now();
+  const nowDay = todayStr(new Date(nowMs));
+  if (!siteUsageDate) {
+    loadSiteUsage();
+  } else if (nowDay !== siteUsageDate) {
+    stopSiteUsageSegment(nowMs);
+    saveSiteUsage(); // 跨天归档
+    siteUsageDate = nowDay;
+    siteUsage[nowDay] = siteUsage[nowDay] || {};
+  }
+  if (isSiteUsageCounting()) {
+    if (siteUsageSegStart && siteUsageSegSite === visibleSiteId) {
+      flushSiteUsageSegment(nowMs); // 延续当前计时段
+    } else {
+      // 首次开始计时 / 切换了网站 / 从暂停恢复：结算旧段并从现在起算
+      stopSiteUsageSegment(nowMs);
+      siteUsageSegStart = nowMs;
+      siteUsageSegSite = visibleSiteId;
+    }
+  } else if (siteUsageSegStart) {
+    stopSiteUsageSegment(nowMs); // 面板关闭 / 失焦 / 最小化 / 空闲：立即停表
+  }
 }
 function startSiteUsageTracking() {
   loadSiteUsage();
+  stopSiteUsageSegment(Date.now());
   if (siteUsageTickTimer) clearInterval(siteUsageTickTimer);
-  siteUsageTickTimer = setInterval(siteUsageTick, 10000);
+  siteUsageTickTimer = setInterval(siteUsageTick, 1000);
+  siteUsageTick();
 }
 function stopSiteUsageTracking() {
+  stopSiteUsageSegment(Date.now());
   if (siteUsageTickTimer) { clearInterval(siteUsageTickTimer); siteUsageTickTimer = null; }
   saveSiteUsage();
+}
+function initSiteUsageGuards() {
+  try {
+    powerMonitor.on('lock-screen', () => { systemSessionLocked = true; stopSiteUsageSegment(Date.now()); });
+    powerMonitor.on('unlock-screen', () => { systemSessionLocked = false; siteUsageTick(); });
+    powerMonitor.on('suspend', () => { systemSessionLocked = true; stopSiteUsageSegment(Date.now()); });
+    powerMonitor.on('resume', () => { systemSessionLocked = false; siteUsageTick(); });
+  } catch (e) { logToFile('WARN', '注册系统锁屏/休眠监听失败', e.message); }
+}
+
+// ========== 手机联动（局域网）==========
+function broadcastPhoneLinkStatus() {
+  try {
+    if (overlayWin && !overlayWin.isDestroyed()) {
+      overlayWin.webContents.send('phone-link-status', phoneLink ? phoneLink.getSnapshot() : null);
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function initPhoneLink() {
+  try {
+    const raw = loadRawConfig(app).config || {};
+    const cfg = normalizePhoneConfig(raw.phoneLink);
+    phoneLinkCfg = cfg;
+    if (!phoneLink) {
+      phoneLink = new PhoneLink(cfg);
+      phoneLink.onPhoneStatus = (locked, st, meta) => {
+        // 手机锁定 → 电脑跟随进入遮罩；手机解锁 → 释放联动锁
+        const want = !!(locked && phoneLink && phoneLink.cfg.enabled && phoneLink.cfg.lockPcWithPhone && !isTestMode);
+        if (want !== phoneForcedLock) {
+          phoneForcedLock = want;
+          logToFile('INFO', '手机联动：手机锁定状态变化 → phoneForcedLock=' + want, { phoneLocked: locked });
+          try { checkTimeAndToggle(); } catch (e) { /* ignore */ }
+        }
+        broadcastPhoneLinkStatus();
+      };
+    } else {
+      phoneLink.updateConfig(cfg);
+    }
+    if (phoneForcedLock && (!cfg.enabled || !cfg.lockPcWithPhone)) {
+      phoneForcedLock = false;
+      try { checkTimeAndToggle(); } catch (e) { /* ignore */ }
+    }
+    if (cfg.enabled && cfg.host) phoneLink.startPolling(3000);
+    else phoneLink.stopPolling();
+    broadcastPhoneLinkStatus();
+  } catch (e) {
+    logToFile('WARN', '手机联动初始化失败', e.message);
+  }
+}
+
+/** 估算本次电脑锁屏还剩多少分钟（用于通知手机锁定多久），无法确定时兜底 60 分钟避免手机永久锁死。 */
+function estimatePcLockRemainMinutes() {
+  const now = Date.now();
+  if (extendedUntil > now) return Math.max(1, Math.ceil((extendedUntil - now) / 60000));
+  const d = new Date();
+  const cur = d.getHours() * 60 + d.getMinutes();
+  let best = 0;
+  for (const r of (timeRanges || [])) {
+    if (!r) continue;
+    const s = r.startMin != null ? r.startMin : null;
+    const e = r.endMin != null ? r.endMin : null;
+    if (s != null && e != null && cur >= s && cur < e) best = Math.max(best, e - cur);
+  }
+  return best > 0 ? Math.max(1, best) : 60;
+}
+
+/** 电脑锁屏开始/结束 → 通知手机锁定/解锁（仅当启用 lockPhoneWithPc 且手机可达）。 */
+function syncPcLockToPhone(pcLocked) {
+  try {
+    if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host) {
+      if (!pcLocked) phoneLockedByPc = false;
+      return;
+    }
+    if (!phoneLink.cfg.lockPhoneWithPc) {
+      phoneLockedByPc = false;
+      return;
+    }
+    if (pcLocked) {
+      if (!phoneLink.reachable) return;
+      const minutes = estimatePcLockRemainMinutes();
+      phoneLink.lockPhone({ minutes, mode: 'normal', reason: '电脑端 FocusLocker 锁屏联动' }).then((r) => {
+        if (r && r.ok) {
+          phoneLockedByPc = true;
+          logToFile('INFO', '手机联动：已通知手机锁定', { minutes });
+        } else {
+          phoneLockedByPc = false;
+          logToFile('WARN', '手机联动：通知手机锁定失败 ' + ((r && r.error) || ''));
+        }
+        broadcastPhoneLinkStatus();
+      }).catch(() => { phoneLockedByPc = false; });
+    } else {
+      if (!phoneLockedByPc) return;
+      phoneLockedByPc = false;
+      phoneLink.unlockPhone().then((r) => {
+        logToFile(r && r.ok ? 'INFO' : 'WARN', '手机联动：通知手机解锁 ' + (r && r.ok ? '成功' : ((r && r.error) || '失败')));
+        broadcastPhoneLinkStatus();
+      }).catch(() => {});
+    }
+  } catch (e) {
+    logToFile('WARN', '手机联动同步失败', e.message);
+  }
 }
 // 返回：{ today: { siteId: 秒 }, days: { 'YYYY-MM-DD': { siteId: 秒 } } }（近 7 天）
 function getSiteStatsData() {
@@ -3024,6 +3195,17 @@ async function createOverlay() {
       overlayWin.webContents.openDevTools({ mode: 'detach' });
     }
     overlayWin.setMenuBarVisibility(false);
+    // 手机联动：电脑进入锁屏 → 通知手机一起锁定（时长按当前时段剩余/延时估算）
+    syncPcLockToPhone(true);
+    // 网站使用时长：窗口失焦/最小化/隐藏立即停表，恢复后继续
+    try {
+      overlayWin.on('blur', () => stopSiteUsageSegment(Date.now()));
+      overlayWin.on('hide', () => stopSiteUsageSegment(Date.now()));
+      overlayWin.on('minimize', () => stopSiteUsageSegment(Date.now()));
+      overlayWin.on('focus', () => siteUsageTick());
+      overlayWin.on('restore', () => siteUsageTick());
+      overlayWin.on('show', () => siteUsageTick());
+    } catch (e) { /* ignore */ }
     topTimer = setInterval(() => {
       if (overlayWin && !overlayWin.isDestroyed() && forceAlwaysOnTop) {
         overlayWin.setAlwaysOnTop(true, 'screen-saver');
@@ -3120,6 +3302,7 @@ async function createOverlay() {
 
 // ========== 清理遮罩 ==========
 function cleanupOverlay() {
+  try { syncPcLockToPhone(false); } catch (e) { /* ignore */ }
   if (activeTimer) {
     clearTimeout(activeTimer.timeoutId);
     activeTimer = null;
@@ -3519,8 +3702,12 @@ ipcMain.handle('switch-site', async (event, targetId) => {
   return site ? site.name : '';
 });
 ipcMain.handle('set-site-view', async (event, active) => {
+  const wasActive = siteViewActive;
   siteViewActive = !!active;
   if (!siteViewActive) sitePanelBounds = null;
+  // 网站面板开/关的瞬间立即停表/起表，避免把关闭后的时间算进最后停留的网站
+  if (wasActive && !siteViewActive) stopSiteUsageSegment(Date.now());
+  else if (!wasActive && siteViewActive) siteUsageTick();
   updateBrowserViewBounds();
   return siteViewActive;
 });
@@ -4724,6 +4911,8 @@ ipcMain.handle('get-focus-report', async (event, days) => getFocusReportData(Mat
 ipcMain.handle('get-site-stats', async () => {
   // 若未加载（如非锁屏期间查询），确保 siteUsage 已初始化
   if (!siteUsageDate) loadSiteUsage();
+  // 读取前先结算当前计时段，让页面上的"今日"数据包含刚过去的几秒
+  try { if (siteUsageSegStart) flushSiteUsageSegment(Date.now()); } catch (e) {}
   return getSiteStatsData();
 });
 ipcMain.handle('save-focus-settings', async (event, settings) => {
@@ -4789,6 +4978,56 @@ ipcMain.handle('save-shortcuts', async (event, shortcuts) => {
 });
 ipcMain.handle('request-emergency-exit', async () => { emergencyExit(); return true; });
 
+// ========== 手机联动 IPC（局域网）==========
+ipcMain.handle('phone-link:status', async () => (phoneLink ? phoneLink.getSnapshot() : null));
+ipcMain.handle('phone-link:test', async (event, cfg) => {
+  try {
+    const merged = normalizePhoneConfig(cfg || (phoneLink ? phoneLink.cfg : {}));
+    if (!merged.host) return { ok: false, error: '请先填写手机 IP', stage: 'config' };
+    const tmp = new PhoneLink(merged);
+    const ping = await tmp.ping(2500);
+    if (!ping.ok) return { ok: false, error: ping.error || '无法连接手机（请确认同一 Wi-Fi 且手机已开启网页设置）', stage: 'ping' };
+    const st = await tmp.fetchStatus(2500);
+    if (!st.ok) return { ok: false, error: st.error || '连接码不正确或手机拒绝访问', stage: 'status', ping: ping.json };
+    return { ok: true, ping: ping.json, status: st.json };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+});
+ipcMain.handle('phone-link:sync-rules', async () => {
+  try {
+    if (!phoneLink) return { ok: false, error: '手机联动未初始化' };
+    if (!phoneLink.cfg.enabled || !phoneLink.cfg.host) return { ok: false, error: '请先启用手机联动并填写手机 IP/连接码' };
+    const rules = pcRangesToPhoneRules(timeRanges);
+    if (!rules.length) return { ok: false, error: '电脑端没有有效的锁屏时段可同步' };
+    const r = await phoneLink.pushPcRanges(timeRanges);
+    broadcastPhoneLinkStatus();
+    if (r.ok) return { ok: true, count: rules.length };
+    return { ok: false, error: r.error || '同步失败', status: r.status };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+});
+ipcMain.handle('phone-link:pull-rules', async () => {
+  try {
+    if (!phoneLink) return { ok: false, error: '手机联动未初始化' };
+    if (!phoneLink.cfg.host) return { ok: false, error: '请先填写手机 IP/连接码' };
+    const r = await phoneLink.pullPhoneRanges();
+    if (!r.ok) return { ok: false, error: r.error || '拉取失败', status: r.status };
+    if (!r.ranges.length) return { ok: false, error: '手机端没有可同步的每日规则（仅同步「每天生效 + 未指定日期 + 未停用」的规则）' };
+    const raw = loadRawConfig(app);
+    const merged = { ...(raw.config || {}) };
+    merged.timeRanges = r.ranges.map(x => ({ start: x.start, end: x.end }));
+    fs.writeFileSync(path.join(raw.dataDir, 'config.json'), JSON.stringify(merged, null, 2), 'utf-8');
+    timeRanges = r.ranges.map(x => ({ startMin: x.startMin, endMin: x.endMin }));
+    logToFile('INFO', '手机联动：已从手机拉取锁屏时段', { count: r.ranges.length, ranges: r.ranges.map(x => `${x.start}-${x.end}`) });
+    broadcastPhoneLinkStatus();
+    return { ok: true, count: r.ranges.length, timeRanges: r.ranges.map(x => `${x.start}-${x.end}`) };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+});
+
 // ========== 遮罩内编辑 config.js ==========
 ipcMain.handle('get-config-for-edit', async () => {
   try {
@@ -4811,7 +5050,8 @@ ipcMain.handle('get-config-for-edit', async () => {
         pinned: !!s.pinned,
         persistent: s.persistent !== false
       })),
-      dailyTasks: normalizeDailyTasks(cfg.dailyTasks).map(t => ({ name: t.name, minutes: t.minutes }))
+      dailyTasks: normalizeDailyTasks(cfg.dailyTasks).map(t => ({ name: t.name, minutes: t.minutes })),
+      phoneLink: normalizePhoneConfig(cfg.phoneLink)
     };
   } catch (e) {
     logToFile('ERROR', '读取配置失败', e.message);
@@ -4904,6 +5144,24 @@ ipcMain.handle('save-config-from-edit', async (event, data) => {
         dailyTasksParsed.push({ name, minutes });
       });
     }
+    // 手机联动配置（可选字段；未提交时保持原值）
+    let phoneLinkNext = null;
+    if (data && data.phoneLink && typeof data.phoneLink === 'object') {
+      const pl = data.phoneLink;
+      const host = String(pl.host || '').trim();
+      const portRaw = (pl.port === '' || pl.port == null) ? 18765 : parseInt(pl.port, 10);
+      if (!Number.isFinite(portRaw) || portRaw < 1 || portRaw > 65535) errors.push(`手机联动端口无效：${pl.port}（应为 1~65535）`);
+      if (host && !/^[A-Za-z0-9_.\-]+$/.test(host)) errors.push(`手机联动手机 IP/主机名格式无效：${host}`);
+      phoneLinkNext = {
+        enabled: !!pl.enabled,
+        host,
+        port: (Number.isFinite(portRaw) && portRaw >= 1 && portRaw <= 65535) ? portRaw : 18765,
+        code: String(pl.code || '').trim(),
+        lockPhoneWithPc: pl.lockPhoneWithPc !== false,
+        lockPcWithPhone: pl.lockPcWithPhone !== false,
+        syncRulesOnSave: pl.syncRulesOnSave !== false
+      };
+    }
     if (errors.length > 0) return { success: false, errors };
     // ---- 合并现有配置，写回 dataDir/config.json（下次启动生效） ----
     const raw = loadRawConfig(app);
@@ -4916,10 +5174,24 @@ ipcMain.handle('save-config-from-edit', async (event, data) => {
     merged.sites = sites;
     // 每日任务：写 normalize 后的稳定 id（name 哈希），空数组表示停用每日任务
     merged.dailyTasks = normalizeDailyTasks(dailyTasksParsed).map(t => ({ id: t.id, name: t.name, minutes: t.minutes }));
+    if (phoneLinkNext) merged.phoneLink = phoneLinkNext;
     delete merged.pinWindows; // 精简：移除窗口置顶配置残留
     guardEnabled = merged.guardEnabled !== false; // 看门狗开关即时生效，无需重启
     const configJsonPath = path.join(raw.dataDir, 'config.json');
     fs.writeFileSync(configJsonPath, JSON.stringify(merged, null, 2), 'utf-8');
+    // 手机联动配置即时生效；启用且开启「保存时同步时段」时把电脑时段推送到手机
+    if (phoneLinkNext) {
+      try {
+        initPhoneLink();
+        if (phoneLinkNext.enabled && phoneLinkNext.host && phoneLinkNext.syncRulesOnSave) {
+          phoneLink.pushPcRanges(timeRanges).then((r) => {
+            logToFile(r && r.ok ? 'INFO' : 'WARN', '手机联动：保存配置后同步时段到手机 ' +
+              (r && r.ok ? ('成功（' + pcRangesToPhoneRules(timeRanges).length + ' 条）') : ((r && r.error) || '失败')));
+            broadcastPhoneLinkStatus();
+          }).catch(() => {});
+        }
+      } catch (e) { logToFile('WARN', '手机联动保存后处理失败', e.message); }
+    }
     logToFile('INFO', '配置已通过遮罩内设置保存（下次启动生效）', {
       configJsonPath,
       dailyTaskCount: merged.dailyTasks.length
@@ -5029,6 +5301,8 @@ app.whenReady().then(async () => {
     }
   }
   initFocusStats();
+  initSiteUsageGuards();
+  initPhoneLink();
   browserViewSession = session.fromPartition(BROWSER_VIEW_PARTITION);
   // 会话存储库自愈：若上次会话检测到持久分区库损坏（cookie 读取超时），
   // 则备份并清空该分区的磁盘存储目录，让 Chromium 重建一份干净的，

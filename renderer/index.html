@@ -6476,6 +6476,29 @@
                   <span class="cfg-hint">改完后请点右上「保存配置」</span>
                 </div>
               </div>
+              <div class="setting-row setting-row-col">
+                <div class="setting-label">
+                  <span>手机联动（安卓端 FocusLocker · 局域网）</span>
+                  <small>手机 App「设置 → 开启网页设置」后，把下方填成手机显示的局域网地址与连接码；同一 Wi-Fi 下即可规则同步与联合锁机。连接码等同于手机控制口令，请勿外泄。</small>
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;width:100%">
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12px"><input type="checkbox" id="cfgPhoneEnabled" /> 启用手机联动</label>
+                  <input type="text" id="cfgPhoneHost" placeholder="手机 IP，如 192.168.1.23" autocomplete="off" />
+                  <input type="text" id="cfgPhonePort" placeholder="端口 18765" inputmode="numeric" autocomplete="off" />
+                  <input type="password" id="cfgPhoneCode" placeholder="手机端连接码" autocomplete="off" />
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px">
+                  <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="cfgPhoneLockPhone" /> 电脑锁屏时同时锁定手机</label>
+                  <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="cfgPhoneLockPc" /> 手机锁定时电脑跟随遮罩</label>
+                  <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="cfgPhoneSyncRules" /> 保存配置时自动同步时段到手机</label>
+                </div>
+                <div class="cfg-daily-actions">
+                  <button class="action-btn-small" type="button" onclick="testPhoneLinkFromUI()">测试连接</button>
+                  <button class="action-btn-small" type="button" onclick="syncRulesToPhoneFromUI()">同步时段到手机</button>
+                  <button class="action-btn-small" type="button" onclick="pullRulesFromPhoneFromUI()">从手机拉取时段</button>
+                  <span class="cfg-hint" id="phoneLinkStatusHint">未检测</span>
+                </div>
+              </div>
               <div class="setting-row">
                 <div class="setting-label">
                   <span>文件查看文件夹</span>
@@ -9527,6 +9550,18 @@
           bindCfgDailyTaskSync();
           renderCfgDailyTaskCards();
         }
+        // 手机联动配置回填
+        const pl = cfg.phoneLink || {};
+        const _plChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+        const _plVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+        _plChk('cfgPhoneEnabled', pl.enabled);
+        _plVal('cfgPhoneHost', pl.host || '');
+        _plVal('cfgPhonePort', pl.port || 18765);
+        _plVal('cfgPhoneCode', pl.code || '');
+        _plChk('cfgPhoneLockPhone', pl.lockPhoneWithPc !== false);
+        _plChk('cfgPhoneLockPc', pl.lockPcWithPhone !== false);
+        _plChk('cfgPhoneSyncRules', pl.syncRulesOnSave !== false);
+        if (typeof refreshPhoneLinkStatusUI === 'function') refreshPhoneLinkStatusUI();
       } catch (e) {console.error('读取配置文件失败', e);}
     }
 
@@ -9546,7 +9581,20 @@
           persistent: s.persistent !== false,
           pinned: !!s.pinned
         })),
-        dailyTasks: (document.getElementById('cfgDailyTasks') || {}).value || ''
+        dailyTasks: (document.getElementById('cfgDailyTasks') || {}).value || '',
+        phoneLink: (function () {
+          const val = (id, d) => { const el = document.getElementById(id); return el ? el.value : d; };
+          const chk = (id) => { const el = document.getElementById(id); return !!(el && el.checked); };
+          return {
+            enabled: chk('cfgPhoneEnabled'),
+            host: String(val('cfgPhoneHost', '') || '').trim(),
+            port: String(val('cfgPhonePort', '18765') || '').trim() || '18765',
+            code: String(val('cfgPhoneCode', '') || '').trim(),
+            lockPhoneWithPc: chk('cfgPhoneLockPhone'),
+            lockPcWithPhone: chk('cfgPhoneLockPc'),
+            syncRulesOnSave: chk('cfgPhoneSyncRules')
+          };
+        })()
       };
       try {
         const res = await window.utils.saveConfigFromEdit(payload);
@@ -9562,6 +9610,78 @@
         errorsEl.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-warning"></use></svg> 保存失败：' + e.message.replace(/</g, '&lt;');
       }
     }
+
+    // ---- 手机联动（局域网 · 安卓端 FocusLocker）----
+    function readPhoneLinkForm() {
+      const val = (id, d) => { const el = document.getElementById(id); return el ? el.value : d; };
+      const chk = (id) => { const el = document.getElementById(id); return !!(el && el.checked); };
+      return {
+        enabled: chk('cfgPhoneEnabled'),
+        host: String(val('cfgPhoneHost', '') || '').trim(),
+        port: String(val('cfgPhonePort', '18765') || '').trim() || '18765',
+        code: String(val('cfgPhoneCode', '') || '').trim(),
+        lockPhoneWithPc: chk('cfgPhoneLockPhone'),
+        lockPcWithPhone: chk('cfgPhoneLockPc'),
+        syncRulesOnSave: chk('cfgPhoneSyncRules')
+      };
+    }
+    function setPhoneLinkHint(text) {
+      const el = document.getElementById('phoneLinkStatusHint');
+      if (el) el.textContent = text;
+    }
+    async function refreshPhoneLinkStatusUI() {
+      try {
+        const st = await window.utils.getPhoneLinkStatus();
+        if (!st) { setPhoneLinkHint('未启用'); return; }
+        if (!st.enabled) { setPhoneLinkHint('未启用'); return; }
+        if (!st.configured) { setPhoneLinkHint('已启用，待填写手机 IP/连接码'); return; }
+        if (st.reachable) {
+          const p = st.phone || {};
+          setPhoneLinkHint('已连通 ' + st.host + ':' + st.port + ' · 手机' + (p.locked ? ('锁定中（' + (p.mode === 'strict' ? '严格' : '一般') + '）') : '未锁定'));
+        } else {
+          setPhoneLinkHint('无法连接：' + (st.lastError || '手机不可达') + '（保存配置后生效）');
+        }
+      } catch (e) { setPhoneLinkHint('状态读取失败'); }
+    }
+    async function testPhoneLinkFromUI() {
+      setPhoneLinkHint('正在测试连接…');
+      try {
+        const res = await window.utils.testPhoneLink(readPhoneLinkForm());
+        if (res && res.ok) {
+          const p = res.status || {};
+          setPhoneLinkHint('连接成功：' + ((res.ping && res.ping.device) || '安卓设备') + ' · 手机' + (p.locked ? '锁定中' : '未锁定') + '（记得保存配置以启用联动）');
+        } else {
+          setPhoneLinkHint('测试失败：' + ((res && res.error) || '未知错误'));
+        }
+      } catch (e) { setPhoneLinkHint('测试失败：' + e.message); }
+    }
+    async function syncRulesToPhoneFromUI() {
+      setPhoneLinkHint('同步中…');
+      try {
+        const res = await window.utils.syncPhoneRules();
+        if (res && res.ok) setPhoneLinkHint('已同步 ' + res.count + ' 条时段到手机');
+        else setPhoneLinkHint('同步失败：' + ((res && res.error) || '未知错误'));
+      } catch (e) { setPhoneLinkHint('同步失败：' + e.message); }
+      refreshPhoneLinkStatusUI();
+    }
+    async function pullRulesFromPhoneFromUI() {
+      setPhoneLinkHint('拉取中…');
+      try {
+        const res = await window.utils.pullPhoneRules();
+        if (res && res.ok) {
+          setPhoneLinkHint('已从手机拉取 ' + res.count + ' 条时段：' + (res.timeRanges || []).join('，') + '（已写入 config.json，已更新输入框）');
+          const el = document.getElementById('cfgTimeRanges');
+          if (el) el.value = (res.timeRanges || []).join(',');
+        } else {
+          setPhoneLinkHint('拉取失败：' + ((res && res.error) || '未知错误'));
+        }
+      } catch (e) { setPhoneLinkHint('拉取失败：' + e.message); }
+    }
+    try {
+      if (window.utils && window.utils.onPhoneLinkStatus) {
+        window.utils.onPhoneLinkStatus(() => { refreshPhoneLinkStatusUI(); });
+      }
+    } catch (e) { /* ignore */ }
 
     // ---- 数据备份 / 导入 ----
     async function exportAllData() {
