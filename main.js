@@ -54,7 +54,8 @@ app.commandLine.appendSwitch('disk-cache-size', String(400 * 1024 * 1024));
 app.commandLine.appendSwitch('renderer-process-limit', '4');
 
 const args = process.argv.slice(1);
-const isTestMode = args.includes('--test');
+// 设置与锁屏预览模式：独立普通窗口打开设置页（收起面板即可预览锁屏外观），不执行真实锁定/看门狗/自启，可与后台生产实例并存
+const isSettingsMode = args.includes('--settings') || args.includes('--preview');
 const isQuickStart = args.includes('--quick-start') || args.includes('--quick');
 let quickModeActive = isQuickStart; // 快速模式标识：本次会话（含 second-instance 触发的快速锁屏）是否处于快速模式
 const isAutoStart = args.includes('--autostart');   // 由自启动注册表项注入：用于延迟/静默待命
@@ -62,24 +63,14 @@ const AUTO_START_DELAY_MS = 5000;                   // 开机自启动延迟：�
 
 // 单实例锁：已有实例运行时直接退出，避免多实例并发读写同一会话数据库导致登录态丢失
 try {
-  const gotLock = app.requestSingleInstanceLock();
-  if (!gotLock && !isTestMode) {
+  // 设置与预览模式不占用单实例锁：后台生产实例运行时也能独立打开设置窗口（该模式不读写网站会话库）
+  const gotLock = isSettingsMode ? true : app.requestSingleInstanceLock();
+  if (!gotLock) {
     logToFile('WARN', '检测到已有实例运行，退出当前实例');
     app.exit(0);
   } else if (gotLock) {
     app.on('second-instance', (event, argv) => {
       try {
-        // 测试模式启动：生产实例收到信号后销毁自身遮罩，让测试实例独占
-        const wantTest = argv.includes('--test');
-        if (wantTest) {
-          logToFile('INFO', 'second-instance 收到测试模式请求，销毁生产遮罩让位');
-          testHandoffActive = true;
-          if (overlayWin && !overlayWin.isDestroyed()) {
-            overlayWin.destroy();
-            cleanupOverlay();
-          }
-          return;
-        }
         // 快速模式请求：由已运行实例直接执行快速锁屏（保持单实例，避免 cookie 库并发写冲突）
         const wantQuick = argv.includes('--quick-start') || argv.includes('--quick');
         if (wantQuick) {
@@ -117,8 +108,6 @@ let guardMode = 'task';   // 看门狗模式：task=计划任务（默认，分�
 let guardEnabled = true;  // 看门狗总开关：false 时禁用"被强杀后自动重启"监测
 let instantMode = false;  // 即时模式：任意时间直接紧急退出（跳过冷却/验证码/时长限制），遮罩顶部胶囊提醒
 let instantModeEnabled = true; // 允许启用即时模式（config.js 参数）：false 时即时模式不可开启、不生效
-let testHandoffActive = false;  // 生产实例收到测试模式 second-instance 信号后置 true：阻止 checkTimeAndToggle 重建遮罩
-const testLockFile = path.join(baseDir, '.test-active'); // 测试实例存活标记文件：退出时删除，生产实例据此恢复调度
 
 let forceAlwaysOnTop = true;
 // 原生保存/打开对话框若处于普通层级，会被 screen-saver 级的锁屏 overlay 压在下方导致看不见、无法交互。
@@ -912,9 +901,9 @@ function queryScheduledTask(taskName) {
 // 主进程被 taskkill /f 强杀时，Job Object 连坐销毁的只是 job 内进程，guard.ps1 得以存活，
 // 实现秒级重启。任务每分钟触发一次，VBS 幂等检查保证 guard 被反杀后能重新拉起。
 function startWatchdogProc() {
-  if (isTestMode || !guardEnabled || watchdogProc) return;
+  if (isSettingsMode || !guardEnabled || watchdogProc) return;
   const exePath = app.getPath('exe');
-  const restartArgs = args.filter(a => a !== '--test').join(' ');
+  const restartArgs = args.filter(a => a !== '--settings' && a !== '--preview').join(' ');
   const script = path.join(baseDir, 'guard-proc.vbs');
   const tr = `wscript.exe "${script}" ${process.pid} "${restartArgs}"`;
   watchdogProc = { pid: process.pid }; // 哨兵：防止重复创建任务
@@ -936,7 +925,7 @@ function startWatchdogProc() {
 
 // 按配置模式启动看门狗
 async function startWatchdog() {
-  if (isTestMode || !guardEnabled) return;
+  if (isSettingsMode || !guardEnabled) return;
   if (guardMode === 'proc') {
     startWatchdogProc();
   } else {
@@ -946,7 +935,7 @@ async function startWatchdog() {
 
 // 定期校验看门狗：task 模式检查任务存在；proc 模式检查守护任务并幂等触发（VBS 自行判断 guard 是否存活）
 async function ensureWatchdog() {
-  if (isTestMode || !guardEnabled) return;
+  if (isSettingsMode || !guardEnabled) return;
   if (guardMode === 'proc') {
     const ok = await queryScheduledTask(GUARD_PROC_TASK_NAME);
     if (!ok) {
@@ -1087,9 +1076,8 @@ function getCurrentRangeEnd() {
   }
   return 0;
 }
-let testEnableLockTime = false; // 测试辅助：--test 模式下模拟真实锁屏时段判断（仅测试用）
 function isInLockTime() {
-  if ((isTestMode && !testEnableLockTime) || emergencyExited || isEmergencyBreak) return false;
+  if (isSettingsMode || emergencyExited || isEmergencyBreak) return false;
   if (phoneForcedLock) return true; // 手机端锁定联动：电脑跟随进入遮罩
   const now = Date.now();
   if (emergencyExemptUntil > now) return false; // 紧急退出豁免：本锁屏时段不再自动锁屏
@@ -2525,7 +2513,6 @@ function registerOverlayShortcuts() {
     if (acc && !globalShortcut.isRegistered(acc)) globalShortcut.register(acc, () => runShortcutAction(action));
   };
   reg(sc.switchSite, 'switchSite');
-  if (isTestMode) reg(sc.toggleAlwaysOnTop, 'toggleAlwaysOnTop');
   reg(sc.emergencyExit, 'emergencyExit');
   reg(sc.toggleAgent, 'toggleAgent');
   reg(sc.extendLock, 'extendLock');
@@ -2761,9 +2748,6 @@ function handleShortcut(event, input) {
     if (input.code === 'Space') {
       event.preventDefault();
       switchToNextSite();
-    } else if (input.code === 'KeyT' && isTestMode) {
-      event.preventDefault();
-      toggleAlwaysOnTop();
     } else if (input.code === 'KeyM') {
       event.preventDefault();
       if (!isMusicPopped) popMusicView();
@@ -2784,7 +2768,7 @@ function handleShortcut(event, input) {
     } else if (input.code === 'KeyL') {
       event.preventDefault();
       toggleSiteLock();
-    } else if (input.code === 'F12' && !isTestMode) {
+    } else if (input.code === 'F12') {
       event.preventDefault();
       emergencyExit();
     }
@@ -2792,15 +2776,11 @@ function handleShortcut(event, input) {
   if (input.code === 'KeyM' && input.type === 'keyUp' && isMusicPopped) {
     restoreMusicView();
   }
-  // 测试模式 / 即时模式：按 Esc 直接退出遮罩（复用测试模式设计）
-  if ((isTestMode || instantMode) && input.key === 'Escape' && input.type === 'keyDown' &&
+  // 即时模式：按 Esc 直接退出遮罩
+  if (instantMode && input.key === 'Escape' && input.type === 'keyDown' &&
       !input.alt && !input.control && !input.shift && !input.meta) {
     event.preventDefault();
-    if (instantMode) {
-      instantEmergencyExit();
-    } else {
-      overlayWin.close();
-    }
+    instantEmergencyExit();
   }
 }
 
@@ -2872,6 +2852,7 @@ function toggleSiteLock() {
 }
 
 function switchSite(targetId) {
+  if (isSettingsMode) return; // 设置与预览模式不创建网站视图（不触碰会话数据库）
   if (siteLockActive) return; // 网站锁定中：禁止切换
   if (targetId === visibleSiteId) return;
   const current = siteList.find(s => s.id === visibleSiteId);
@@ -3025,7 +3006,7 @@ function initPhoneLink() {
       phoneLink = new PhoneLink(cfg);
       phoneLink.onPhoneStatus = (locked, st, meta) => {
         // 手机锁定 → 电脑跟随进入遮罩；手机解锁 → 释放联动锁
-        const want = !!(locked && phoneLink && phoneLink.cfg.enabled && phoneLink.cfg.lockPcWithPhone && !isTestMode);
+        const want = !!(locked && phoneLink && phoneLink.cfg.enabled && phoneLink.cfg.lockPcWithPhone && !isSettingsMode);
         if (want !== phoneForcedLock) {
           phoneForcedLock = want;
           logToFile('INFO', '手机联动：手机锁定状态变化 → phoneForcedLock=' + want, { phoneLocked: locked });
@@ -3113,7 +3094,7 @@ function getSiteStatsData() {
   return result;
 }
 function toggleAlwaysOnTop() {
-  if (!isTestMode) return;
+  if (!isSettingsMode) return;
   forceAlwaysOnTop = !forceAlwaysOnTop;
   if (overlayWin && !overlayWin.isDestroyed()) {
     overlayWin.setAlwaysOnTop(forceAlwaysOnTop, 'screen-saver');
@@ -3121,7 +3102,7 @@ function toggleAlwaysOnTop() {
   }
 }
 
-// 生产模式「查看验证码」：临时关闭/恢复强制置顶（不受 isTestMode 限制，供渲染端一键调用）
+// 「查看验证码」：临时关闭/恢复强制置顶（供渲染端一键调用）
 function setOverlayAlwaysOnTop(enabled) {
   forceAlwaysOnTop = !!enabled;
   if (overlayWin && !overlayWin.isDestroyed()) {
@@ -3191,9 +3172,6 @@ async function createOverlay() {
       overlayWin.webContents.send('external-link-blocked', url);
       return { action: 'deny' };
     });
-    if (isTestMode) {
-      overlayWin.webContents.openDevTools({ mode: 'detach' });
-    }
     overlayWin.setMenuBarVisibility(false);
     // 手机联动：电脑进入锁屏 → 通知手机一起锁定（时长按当前时段剩余/延时估算）
     syncPcLockToPhone(true);
@@ -3263,7 +3241,6 @@ async function createOverlay() {
 
     // ===== 拦截窗口关闭 =====
     overlayWin.on('close', (event) => {
-      if (isTestMode) return;
       // 紧急退出正在关闭时放行；否则锁屏时段/倒计时/每日任务未达标均拦截关闭
       const dailyProgress = getDailyTaskProgress();
       const blockByDaily = !emergencyExitInProgress && !dailyProgress.met;
@@ -3298,6 +3275,51 @@ async function createOverlay() {
   } catch (err) {
     logToFile('ERROR', '创建遮罩失败', err);
   }
+}
+
+// ========== 设置与锁屏预览窗口（--settings / --preview，独立启动） ==========
+function createSettingsWindow() {
+  if (overlayWin && !overlayWin.isDestroyed()) { overlayWin.show(); overlayWin.focus(); return; }
+  const win = new BrowserWindow({
+    width: 1180,
+    height: 820,
+    minWidth: 900,
+    minHeight: 620,
+    title: 'FocusLocker · 设置与锁屏预览',
+    backgroundColor: '#0b0e17',
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      webSecurity: false,
+      preload: path.join(__dirname, 'preload.js')
+    }
+  });
+  overlayWin = win; // 复用既有 IPC 对 overlayWin 的引用（对话框/状态推送/通知等）
+  win.setMenuBarVisibility(false);
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.once('ready-to-show', () => { try { win.show(); win.focus(); } catch (e) {} });
+  win.webContents.on('will-navigate', (event, url) => {
+    event.preventDefault();
+    win.webContents.send('external-link-blocked', url);
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    win.webContents.send('external-link-blocked', url);
+    return { action: 'deny' };
+  });
+  // 预览窗口按 Esc 关闭（真实锁屏遮罩不挂此逻辑）
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.key === 'Escape' && input.type === 'keyDown' && !input.alt && !input.control && !input.shift && !input.meta) {
+      event.preventDefault();
+      try { win.close(); } catch (e) {}
+    }
+  });
+  win.on('closed', () => {
+    if (overlayWin === win) overlayWin = null;
+    app.quit();
+  });
+  logToFile('INFO', '已打开设置与锁屏预览窗口（不执行真实锁定）');
 }
 
 // ========== 清理遮罩 ==========
@@ -3363,11 +3385,6 @@ function cleanupOverlay() {
     saveFocusSettingsToFile({ ...focusSettings });
     try { loadConfig(); } catch (e) { logToFile('WARN', '锁屏会话结束后 reload config 失败', e.message); }
     logToFile('INFO', '锁屏会话已结束，已清除会话时段保护并重新加载 config.js');
-  }
-  if (isTestMode && !isEmergencyBreak && !instantMode) {
-    // 即时模式下关闭遮罩不退出进程（与生产行为一致），便于测试"退出后重新锁屏"
-    if (checkTimer) { clearInterval(checkTimer); checkTimer = null; }
-    app.quit();
   }
 }
 
@@ -3557,6 +3574,7 @@ function relockOverlay() {
 }
 // 独立注册"重新锁定"全局快捷键：不依赖遮罩生命周期，即时退出（遮罩关闭）后仍可用
 function registerRelockShortcut() {
+  if (isSettingsMode) return; // 设置与预览窗口不注册全局快捷键，避免与后台生产实例抢占
   const sc = { ...DEFAULT_SHORTCUTS, ...((focusSettings.shortcuts) || {}) };
   const acc = sc.relock;
   if (!acc) return;
@@ -3627,26 +3645,7 @@ function clearTimerResultFile() {
 }
 
 function checkTimeAndToggle() {
-  if (isTestMode || emergencyExited) return;
-  // 测试模式交接：生产实例在测试实例运行期间不重建遮罩
-  if (testHandoffActive) {
-    let testRunning = false;
-    try {
-      const pidStr = fs.readFileSync(testLockFile, 'utf-8').trim();
-      const pid = parseInt(pidStr, 10);
-      if (Number.isFinite(pid) && pid > 0) {
-        process.kill(pid, 0); // 信号 0：不实际发信号，仅检测进程是否存在；不存在则抛异常
-        testRunning = true;
-      }
-    } catch (e) { /* 文件不存在或进程已终止 */ }
-    if (!testRunning) {
-      testHandoffActive = false;
-      try { fs.rmSync(testLockFile, { force: true }); } catch (e) {}
-      logToFile('INFO', '测试实例已退出，恢复生产锁屏调度');
-    } else {
-      return;
-    }
-  }
+  if (emergencyExited) return;
   if (isInLockTime() && !overlayWin) {
     minimizeAllWindows();
     setTimeout(() => createOverlay(), 300);
@@ -3678,7 +3677,8 @@ function notifyDailyTaskBlocking(progress) {
 
 // ========== IPC ==========
 ipcMain.on('close-overlay', () => {
-  if (overlayWin && isTestMode) overlayWin.close();
+  // 仅设置与锁屏预览窗口可自行关闭（真实锁屏遮罩受 close 拦截与验证码保护）
+  if (overlayWin && isSettingsMode) overlayWin.close();
 });
 ipcMain.handle('get-auto-launch-status', async () => autoLaunchEnabled);
 ipcMain.handle('toggle-auto-launch', async () => {
@@ -3745,38 +3745,8 @@ ipcMain.handle('consume-verify-code', async () => {
   }
   return { ok: false, remaining: verifyCodeQuota };
 });
-ipcMain.handle('get-test-mode', async () => isTestMode);
+ipcMain.handle('get-settings-mode', async () => isSettingsMode);
 ipcMain.handle('get-instant-mode', async () => instantMode);
-// 测试辅助（仅 --test 模式）：绕过全局快捷键直接驱动即时退出/手动重新锁定，供 CDP 冒烟测试
-if (isTestMode) {
-  ipcMain.handle('test-instant-exit', async () => {
-    if (!instantMode) return { skipped: true };
-    instantEmergencyExit();
-    return { skipped: false, exemptUntil: emergencyExemptUntil };
-  });
-  ipcMain.handle('test-relock', async () => {
-    relockOverlay();
-    return {
-      overlayExists: !!(overlayWin && !overlayWin.isDestroyed()),
-      inLockTime: isInLockTime(),
-      exemptUntil: emergencyExemptUntil
-    };
-  });
-  // 安全网：遮罩销毁后由主进程延迟触发 relockOverlay（fire-and-forget，供 SendKeys 快捷键测试兜底）
-  ipcMain.on('test-relock-after-delay', (event, ms) => {
-    const delay = Math.max(100, Math.min(30000, Number(ms) || 500));
-    setTimeout(() => { try { relockOverlay(); } catch (e) {} }, delay);
-  });
-  // 开启/关闭"模拟真实锁屏时段判断"（默认关闭时 isInLockTime 恒 false，与测试模式原有行为一致）
-  ipcMain.handle('test-set-lock-simulation', async (event, v) => {
-    testEnableLockTime = v === true;
-    return { enabled: testEnableLockTime, inLockTime: isInLockTime() };
-  });
-  // 测试辅助：直接驱动 agent 工具执行（验证工具参数校验与权限约束）
-  ipcMain.handle('test-tool-call', async (event, toolName, args) => {
-    return await executeToolCall(toolName, args || {});
-  });
-}
 ipcMain.handle('get-quick-start-mode', async () => isQuickStart || quickModeActive);
 
 // 延长锁屏
@@ -5280,6 +5250,15 @@ app.whenReady().then(async () => {
     await new Promise(r => setTimeout(r, AUTO_START_DELAY_MS));
   }
   if (!ensureAdmin()) return;
+  if (isSettingsMode) {
+    // 独立设置与锁屏预览：仅加载配置/设置，不启用真实锁定、看门狗、自启、网站视图与系统静音
+    loadConfig();
+    loadFocusSettings();
+    initFocusStats();
+    initPhoneLink();
+    createSettingsWindow();
+    return;
+  }
   loadConfig();
   clearTimerResultFile(); // 次日启动时清除上次锁屏落盘的计时结果
   loadFocusSettings();
@@ -5372,9 +5351,9 @@ app.whenReady().then(async () => {
       extensionLoadResults = [];
       logToFile('ERROR', '扩展加载流程失败', err.message);
     });
-  // 自启动配置在非测试模式下始终应用（含快速模式，避免用户常用快捷方式启动导致配置永不写入）
+  // 自启动配置始终应用（含快速模式，避免用户常用快捷方式启动导致配置永不写入）
   // 同时启动看门狗：taskkill /f 强杀后自动拉起；每次启动先清除上次遗留的优雅退出标记
-  if (!isTestMode) {
+  if (!isSettingsMode) {
     try { fs.rmSync(GRACE_EXIT_FLAG, { force: true }); } catch (e) {}
     if (guardEnabled) {
       // 被看门狗强杀拉起：进入 20 分钟紧急退出冷却，防止"杀进程重启"绕过锁屏
@@ -5403,10 +5382,6 @@ app.whenReady().then(async () => {
     }
     }, 500);
     checkTimer = setInterval(checkTimeAndToggle, 30 * 1000);
-  } else if (isTestMode) {
-    // 写入测试存活标记：生产实例据此跳过遮罩重建，退出时删除
-    try { fs.writeFileSync(testLockFile, String(process.pid), 'utf-8'); } catch (e) {}
-    createOverlay();
   } else {
     checkTimer = setInterval(checkTimeAndToggle, 30 * 1000);
     checkTimeAndToggle();
@@ -5419,15 +5394,14 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {});
 app.on('before-quit', () => {
-  // 测试模式退出：删除存活标记，生产实例下次 checkTimeAndToggle 时恢复调度
-  if (isTestMode) {
-    try { fs.rmSync(testLockFile, { force: true }); } catch (e) {}
+  // 设置与预览窗口退出时绝不能写优雅退出标记或删除看门狗任务（会破坏后台生产实例的守护）
+  if (!isSettingsMode) {
+    // 优雅退出标记：写入自身 PID，看门狗据此判断"主动退出"而不再重启
+    try { fs.writeFileSync(GRACE_EXIT_FLAG, String(process.pid)); } catch (e) {}
+    // 删除看门狗计划任务（task 与 proc 模式都清理，配合优雅退出标记双保险，防止优雅退出后仍被拉起）
+    spawn('schtasks', ['/Delete', '/TN', GUARD_TASK_NAME, '/F'], { windowsHide: true, stdio: 'ignore' });
+    spawn('schtasks', ['/Delete', '/TN', GUARD_PROC_TASK_NAME, '/F'], { windowsHide: true, stdio: 'ignore' });
   }
-  // 优雅退出标记：写入自身 PID，看门狗据此判断"主动退出"而不再重启
-  try { fs.writeFileSync(GRACE_EXIT_FLAG, String(process.pid)); } catch (e) {}
-  // 删除看门狗计划任务（task 与 proc 模式都清理，配合优雅退出标记双保险，防止优雅退出后仍被拉起）
-  spawn('schtasks', ['/Delete', '/TN', GUARD_TASK_NAME, '/F'], { windowsHide: true, stdio: 'ignore' });
-  spawn('schtasks', ['/Delete', '/TN', GUARD_PROC_TASK_NAME, '/F'], { windowsHide: true, stdio: 'ignore' });
   // 关闭所有扩展 UI 窗口（before-quit 阶段若用户手动关遮罩后打开的窗口可能仍存在）
   for (const w of [...openExtensionWindows]) {
     try { if (w && !w.isDestroyed()) w.close(); } catch (_) {}

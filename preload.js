@@ -13,14 +13,8 @@ contextBridge.exposeInMainWorld('utils', {
     const ss = String(now.getSeconds()).padStart(2,'0');
     return { line1: `${y}/${m}/${d} 周${day}`, line2: `${hh}:${mm}:${ss}` };
   },
-  getTestMode: () => ipcRenderer.invoke('get-test-mode'),
+  getSettingsMode: () => ipcRenderer.invoke('get-settings-mode'),
   getInstantMode: () => ipcRenderer.invoke('get-instant-mode'),
-  // 测试辅助（仅 --test 模式可用）
-  testInstantExit: () => ipcRenderer.invoke('test-instant-exit'),
-  testRelock: () => ipcRenderer.invoke('test-relock'),
-  testRelockAfterDelay: (ms) => ipcRenderer.send('test-relock-after-delay', ms),
-  testSetLockSimulation: (v) => ipcRenderer.invoke('test-set-lock-simulation', v),
-  testToolCall: (toolName, args) => ipcRenderer.invoke('test-tool-call', toolName, args),
   getQuickStartMode: () => ipcRenderer.invoke('get-quick-start-mode'),
   closeOverlay: () => ipcRenderer.send('close-overlay'),
   getSoundCovers: () => ipcRenderer.invoke('get-sound-covers'),

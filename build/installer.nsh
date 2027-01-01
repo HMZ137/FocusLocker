@@ -14,10 +14,12 @@
 !macro customInstall
   ; 开始菜单文件夹：FocusLocker
   CreateDirectory "$SMPROGRAMS\FocusLocker"
-  ; 三个模式快捷方式（无参数=正常模式，--quick-start=快速模式，--test=测试模式）
+  ; 三个模式快捷方式（无参数=正常模式，--quick-start=快速模式，--settings=设置与锁屏预览）
   CreateShortCut "$SMPROGRAMS\FocusLocker\正常模式.lnk" "$INSTDIR\FocusLocker.exe"
   CreateShortCut "$SMPROGRAMS\FocusLocker\快速模式.lnk" "$INSTDIR\FocusLocker.exe" "--quick-start"
-  CreateShortCut "$SMPROGRAMS\FocusLocker\测试模式.lnk" "$INSTDIR\FocusLocker.exe" "--test"
+  CreateShortCut "$SMPROGRAMS\FocusLocker\设置与预览.lnk" "$INSTDIR\FocusLocker.exe" "--settings"
+  ; 清理旧版遗留的测试模式快捷方式
+  Delete "$SMPROGRAMS\FocusLocker\测试模式.lnk"
   ; 桌面快捷方式：仅正常模式
   CreateShortCut "$DESKTOP\FocusLocker.lnk" "$INSTDIR\FocusLocker.exe"
   ; 为以上全部快捷方式启用"以管理员身份运行"
@@ -27,6 +29,7 @@
 !macro customUnInstall
   Delete "$SMPROGRAMS\FocusLocker\正常模式.lnk"
   Delete "$SMPROGRAMS\FocusLocker\快速模式.lnk"
+  Delete "$SMPROGRAMS\FocusLocker\设置与预览.lnk"
   Delete "$SMPROGRAMS\FocusLocker\测试模式.lnk"
   RMDir "$SMPROGRAMS\FocusLocker"
   Delete "$DESKTOP\FocusLocker.lnk"

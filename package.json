@@ -6,7 +6,7 @@
   "main": "main.js",
   "scripts": {
     "build": "electron-builder",
-    "test": "chcp 65001 && electron . --test",
+    "settings": "chcp 65001 && electron . --settings",
     "start": "chcp 65001 && electron ."
   },
   "build": {

@@ -78,8 +78,10 @@ npm install
 # 直接启动遮罩内主界面（非定时触发测试）
 npm start
 
-# 可选：测试模式（关闭时段判定，按 Esc 直接退出遮罩；详见 main.js --test 参数）
-node main.js --test
+# 可选：设置与锁屏预览模式（独立普通窗口，默认打开设置页，收起面板即可预览锁屏外观；
+# 不执行真实锁定/看门狗/自启，可与后台生产实例并存；也可由安装后的「设置与预览」快捷方式启动）
+npm run settings
+# 等价：node main.js --settings 或 electron . --settings
 ```
 
 注意：应用设计为单实例运行，第二个实例会直接退出以保护 SQLite cookies 数据库写入——毕竟多开容易崩，史山经不起折腾。

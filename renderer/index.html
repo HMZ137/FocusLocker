@@ -5955,8 +5955,8 @@
       <div class="pinned-todos" id="pinnedTodos"></div>
 
       <div id="testNotice" class="test-notice"><svg class="icon" aria-hidden="true">
-          <use href="#icon-test"></use>
-        </svg> 测试模式 — 按 <strong>Esc</strong> 退出</div>
+          <use href="#icon-settings"></use>
+        </svg> 设置与锁屏预览 — 收起面板即可预览锁屏 · 按 <strong>Esc</strong> 退出</div>
       <div id="quickNotice" class="test-notice" style="display:none;"><svg class="icon" aria-hidden="true">
           <use href="#icon-quick"></use>
         </svg> 快速启动模式</div>
@@ -5981,7 +5981,7 @@
             </svg><span>置顶</span></button>
           <button id="exitBtn" class="action-btn" onclick="exitTest()"><svg class="icon" aria-hidden="true">
               <use href="#icon-unlock"></use>
-            </svg><span>退出测试</span></button>
+            </svg><span>退出预览</span></button>
         </div>
       </div>
 
@@ -6631,7 +6631,7 @@
     // 全部 JavaScript 功能（完整）
     // ============================================================
     let alwaysOnTop = true;
-    let isTestMode = false;
+    let isSettingsMode = false;
     let siteList = [];
     let currentSiteName = '';
     let layoutStyle = 'modern'; // 界面风格：modern 现代 / legacy 经典
@@ -7741,7 +7741,7 @@
       const q = document.getElementById('quickNotice');
       const i = document.getElementById('instantNotice');
       if (t && (t.style.display === 'block' || t.style.display === 'flex')) {
-        rows.push(liveRow('#icon-test', '测试模式（按 Esc 退出）', '进行中', false));
+        rows.push(liveRow('#icon-test', '设置与锁屏预览（Esc 退出）', '进行中', false));
       }
       if (i && (i.style.display === 'block' || i.style.display === 'flex')) {
         rows.push(liveRow('#icon-quick', '即时模式（Esc / 快捷键退出）', '进行中', false));
@@ -11743,12 +11743,12 @@
       applyTheme(); // 同步主题按钮激活态（首屏 data-theme 已由 head 内联脚本设置）
 
       // 并行拉取互不依赖的启动数据（IPC 全为只读 getter，串行只会累加调度开销）
-      const [testModeRes, sitesRes, curSiteRes] = await Promise.allSettled([
-        window.utils.getTestMode(),
+      const [settingsModeRes, sitesRes, curSiteRes] = await Promise.allSettled([
+        window.utils.getSettingsMode(),
         window.utils.getSites(),
         window.utils.getCurrentSite()
       ]);
-      try { isTestMode = testModeRes.value; } catch (e) { }
+      try { isSettingsMode = settingsModeRes.value; } catch (e) { }
       try { siteList = sitesRes.value; currentSiteName = curSiteRes.value; } catch (e) { console.error('获取站点信息失败', e); }
 
       updateClock();
@@ -11794,13 +11794,16 @@
         updateSwitchButton();
       } catch (e) { }
 
-      if (isTestMode) {
+      if (isSettingsMode) {
+        // 设置与锁屏预览模式：复用预览模式布局样式，默认打开「设置」页；收起面板即可查看锁屏预览
         document.getElementById('testNotice').style.display = 'block';
         document.getElementById('exitBtn').style.display = 'inline-block';
         document.getElementById('topBtn').style.display = 'inline-block';
         document.body.classList.add('is-test-mode');
+        switchAgentPage('settings');
+        if (!isAgentOpen) toggleAgent();
       }
-      // 同步「查看验证码」配额显示（设置面板入口，生产 / 测试模式均可用）
+      // 同步「查看验证码」配额显示（设置面板入口）
       refreshVcQuota();
 
       const [instantRes, quickRes] = await Promise.allSettled([
