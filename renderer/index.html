@@ -5763,9 +5763,67 @@
   <script src="../assets/vendor/marked.min.js"></script>
   <script src="../assets/vendor/highlight.min.js"></script>
   <script src="../assets/vendor/katex.min.js"></script>
+  <style id="settings-preview-style">
+    /* ===== 独立设置页（--settings）与 15 秒锁屏预览 ===== */
+    #settingsStandaloneBar { display: none; }
+    body.settings-mode { overflow: hidden; }
+    body.settings-mode .overlay > *:not(#leftArea) { display: none !important; }
+    body.settings-mode #leftArea { display: block !important; position: static !important; width: 100% !important; height: 100% !important; }
+    body.settings-mode #leftArea > *:not(#agentPanel) { display: none !important; }
+    body.settings-mode #agentPanel {
+      position: fixed !important;
+      top: 58px; left: 0; right: 0; bottom: 0;
+      width: 100%; height: auto; max-height: none;
+      transform: none !important;
+      background: transparent;
+      border-top: none;
+      box-shadow: none;
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      border-radius: 0;
+      padding: 12px 24px 28px;
+      z-index: 30;
+      display: flex;
+      pointer-events: auto;
+    }
+    body.settings-mode #agentPanel .agent-header { display: none !important; }
+    body.settings-mode #agentPanel .agent-page { max-width: 1120px; width: 100%; margin: 0 auto; }
+    body.settings-mode #settingsStandaloneBar {
+      display: flex;
+      position: fixed; top: 0; left: 0; right: 0; height: 58px; z-index: 40;
+      align-items: center; justify-content: space-between; gap: 12px;
+      padding: 0 24px;
+      background: rgba(15, 17, 26, 0.78);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    }
+    html[data-theme="light"] body.settings-mode #settingsStandaloneBar { background: rgba(248, 250, 252, 0.88); }
+    .ssb-title { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 700; color: var(--text-primary); letter-spacing: .02em; }
+    .ssb-title .icon { width: 19px; height: 19px; }
+    .ssb-actions { display: flex; align-items: center; gap: 12px; }
+    .ssb-notice { font-size: 12px; color: var(--text-muted); }
+    /* 15 秒锁屏预览：只展示锁屏外观（时钟/日期/格言/背景），隐藏交互 dock 与设置面板 */
+    body.lock-preview-mode .dock-wrapper,
+    body.lock-preview-mode #agentPanel,
+    body.lock-preview-mode #quickNotice,
+    body.lock-preview-mode #instantNotice { display: none !important; }
+    body.lock-preview-mode #testNotice {
+      display: flex !important;
+      position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
+      margin: 0; z-index: 9999;
+    }
+  </style>
 </head>
 
 <body>
+  <!-- 独立设置页顶栏（--settings 模式显示；正常锁屏/预览模式隐藏） -->
+  <div id="settingsStandaloneBar">
+    <div class="ssb-title"><svg class="icon" aria-hidden="true"><use href="#icon-settings"></use></svg> FocusLocker 设置</div>
+    <div class="ssb-actions">
+      <span class="ssb-notice">改完记得点各区块的保存按钮</span>
+      <button id="ssbPreviewBtn" class="action-btn-small primary" type="button" onclick="enterLockPreview()">预览锁屏（15 秒）</button>
+    </div>
+  </div>
   <!-- 背景氛围层：发光光晕（pointer-events none，不拦截交互） -->
   <div class="bg-fx" aria-hidden="true">
     <div class="glow glow-a"></div>
@@ -6914,6 +6972,65 @@
     function exitTest() {
       if (window.utils && window.utils.closeOverlay) {
         window.utils.closeOverlay();
+      }
+    }
+
+    // ===== 设置页「预览锁屏」：进入 15 秒全屏预览（仅视觉展示，不触发真实锁定/看门狗/手机联动） =====
+    let lockPreviewCountdown = null;
+    async function enterLockPreview() {
+      if (!isSettingsMode) return;
+      try {
+        const res = await window.utils.startLockPreview(15);
+        if (res && res.ok === false) showSystemToast('预览启动失败：' + (res.error || '未知错误'), 'warning');
+      } catch (e) { console.error('启动锁屏预览失败', e); }
+    }
+    function stopPreviewCountdown() {
+      if (lockPreviewCountdown) { clearInterval(lockPreviewCountdown); lockPreviewCountdown = null; }
+    }
+    function startPreviewCountdown(seconds) {
+      stopPreviewCountdown();
+      let left = Math.max(1, parseInt(seconds, 10) || 15);
+      const render = () => {
+        const el = document.getElementById('previewCount');
+        if (el) el.textContent = String(Math.max(0, left));
+      };
+      render();
+      lockPreviewCountdown = setInterval(() => {
+        left--;
+        render();
+        if (left <= 0) stopPreviewCountdown();
+      }, 1000);
+    }
+    function enterLockPreviewUI(seconds) {
+      stopPreviewCountdown();
+      document.body.classList.remove('settings-mode');
+      document.body.classList.add('lock-preview-mode');
+      const sec = Math.max(1, parseInt(seconds, 10) || 15);
+      const notice = document.getElementById('testNotice');
+      if (notice) {
+        notice.style.display = 'flex';
+        notice.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-lock"></use></svg> 锁屏预览 — <strong><span id="previewCount">' + sec + '</span> 秒后自动返回设置</strong>（按 Esc 提前退出）';
+      }
+      try { updateClock(); } catch (e) {}
+      startPreviewCountdown(sec);
+    }
+    // 预览中按 Esc：通知主进程提前结束预览（主进程 before-input-event 同样处理，双保险）
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && document.body.classList.contains('lock-preview-mode')) {
+        e.preventDefault();
+        try { window.utils.stopLockPreview(); } catch (err) {}
+      }
+    }, true);
+    function exitLockPreviewUI() {
+      stopPreviewCountdown();
+      document.body.classList.remove('lock-preview-mode');
+      if (isSettingsMode) {
+        document.body.classList.add('settings-mode');
+        const notice = document.getElementById('testNotice');
+        if (notice) { notice.style.display = 'none'; notice.innerHTML = ''; }
+        switchAgentPage('settings');
+        const btn = document.getElementById('ssbPreviewBtn');
+        if (btn) { try { btn.focus(); } catch (e) {} }
       }
     }
 
@@ -11795,13 +11912,15 @@
       } catch (e) { }
 
       if (isSettingsMode) {
-        // 设置与锁屏预览模式：复用预览模式布局样式，默认打开「设置」页；收起面板即可查看锁屏预览
-        document.getElementById('testNotice').style.display = 'block';
-        document.getElementById('exitBtn').style.display = 'inline-block';
-        document.getElementById('topBtn').style.display = 'inline-block';
-        document.body.classList.add('is-test-mode');
+        // 独立设置页模式：只展示设置内容；点顶栏「预览锁屏（15 秒）」全屏预览后自动返回
+        document.body.classList.add('settings-mode');
         switchAgentPage('settings');
-        if (!isAgentOpen) toggleAgent();
+        if (window.utils && window.utils.onLockPreviewState) {
+          window.utils.onLockPreviewState((state) => {
+            if (state && state.active) enterLockPreviewUI(state.seconds || 15);
+            else exitLockPreviewUI();
+          });
+        }
       }
       // 同步「查看验证码」配额显示（设置面板入口）
       refreshVcQuota();

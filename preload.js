@@ -15,6 +15,12 @@ contextBridge.exposeInMainWorld('utils', {
   },
   getSettingsMode: () => ipcRenderer.invoke('get-settings-mode'),
   getInstantMode: () => ipcRenderer.invoke('get-instant-mode'),
+  // 设置页「预览锁屏」：进入 15 秒全屏预览，倒计时结束自动返回设置页
+  startLockPreview: (seconds) => ipcRenderer.invoke('start-lock-preview', seconds),
+  stopLockPreview: () => ipcRenderer.invoke('stop-lock-preview'),
+  onLockPreviewState: (callback) => {
+    ipcRenderer.on('lock-preview-state', (event, state) => callback(state));
+  },
   getQuickStartMode: () => ipcRenderer.invoke('get-quick-start-mode'),
   closeOverlay: () => ipcRenderer.send('close-overlay'),
   getSoundCovers: () => ipcRenderer.invoke('get-sound-covers'),

@@ -78,8 +78,9 @@ npm install
 # 直接启动遮罩内主界面（非定时触发测试）
 npm start
 
-# 可选：设置与锁屏预览模式（独立普通窗口，默认打开设置页，收起面板即可预览锁屏外观；
-# 不执行真实锁定/看门狗/自启，可与后台生产实例并存；也可由安装后的「设置与预览」快捷方式启动）
+# 可选：独立「设置」页窗口（只显示设置内容；顶栏点「预览锁屏（15 秒）」会全屏进入 15 秒锁屏外观预览，
+# 倒计时结束自动返回设置页，Esc 可提前退出；不执行真实锁定/看门狗/自启，可与后台生产实例并存；
+# 也可由安装后的「设置与预览」快捷方式启动）
 npm run settings
 # 等价：node main.js --settings 或 electron . --settings
 ```
@@ -119,6 +120,8 @@ npm run dist
 ```
 
 保存后重启应用生效。锁屏期间在“设置页”保存配置会将 config.js 合并写入，并提示下次启动生效（部分字段如 autoLaunch / guardEnabled 会即时生效，但推荐重启保平安）。
+
+> 文件库隔离：应用内部目录不会出现在文件库里，也不能通过文件预览读取——包括用户数据目录下的 `extensions / userstyles / todos / logs / Partitions / ext-unpacked`、安装目录源码，以及 `files/` 内同名的应用数据子目录（如 `files/extensions`、`files/userstyles`、`files/todos`、`files/sounds-media`，常由旧版本或解压备份残留）。手动把这类目录加进 `fileViewDirs` 会被忽略；`fileViewDirs` 之外的任意路径同样拒绝预览。
 
 ---
 

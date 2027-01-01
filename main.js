@@ -219,6 +219,11 @@ let phoneLinkCfg = normalizePhoneConfig(null);
 let phoneForcedLock = false;   // 手机处于锁定状态 → 电脑进入遮罩（锁电脑）
 let phoneLockedByPc = false;   // 当前手机锁定是否由电脑端触发（决定电脑解锁时要不要解锁手机）
 
+// ===== 设置页的「预览锁屏」：15 秒全屏预览，仅视觉展示，不执行任何真实锁定/看门狗/手机联动 =====
+const LOCK_PREVIEW_SECONDS = 15;
+let lockPreviewActive = false;
+let lockPreviewTimer = null;
+
 let timeRanges = [];
 let userScripts = [];
 let userStyles = []; // 用户样式（.user.css），随网站 BrowserView 加载注入
@@ -2910,10 +2915,9 @@ function isSiteUsageCounting() {
     if (systemSessionLocked) return false;
     if (!visibleSiteId) return false;
     if (!overlayWin.isVisible() || overlayWin.isMinimized() || !overlayWin.isFocused()) return false;
-    if (layoutMode === 'legacy') {
-      // 经典布局：网站在遮罩右侧常驻显示，只要遮罩窗口满足上述可见/焦点条件即计入
-    } else if (!(siteViewActive && sitePanelBounds && sitePanelBounds.width > 0 && sitePanelBounds.height >= 40)) {
-      // 现代布局：必须真正打开着网站面板
+    // 经典布局：网站在遮罩右侧常驻显示，只要遮罩窗口满足上述可见/焦点条件即计入；
+    // 现代布局：必须真正打开着网站面板
+    if (layoutMode !== 'legacy' && !(siteViewActive && sitePanelBounds && sitePanelBounds.width > 0 && sitePanelBounds.height >= 40)) {
       return false;
     }
     try {
@@ -3277,6 +3281,38 @@ async function createOverlay() {
   }
 }
 
+// ========== 设置页「预览锁屏」：进入 15 秒全屏预览后自动退出回到设置页 ==========
+function stopLockPreview() {
+  if (lockPreviewTimer) { clearTimeout(lockPreviewTimer); lockPreviewTimer = null; }
+  if (!lockPreviewActive) return;
+  lockPreviewActive = false;
+  if (isSettingsMode && overlayWin && !overlayWin.isDestroyed()) {
+    try { overlayWin.setFullScreen(false); } catch (e) {}
+    try { overlayWin.setAlwaysOnTop(false); } catch (e) {}
+    try { overlayWin.show(); overlayWin.focus(); } catch (e) {}
+    try { overlayWin.webContents.send('lock-preview-state', { active: false, seconds: 0 }); } catch (e) {}
+  }
+  logToFile('INFO', '锁屏预览结束，已返回设置页');
+}
+
+function startLockPreview(seconds) {
+  if (!isSettingsMode || !overlayWin || overlayWin.isDestroyed()) {
+    return { ok: false, error: '仅设置与预览模式可用' };
+  }
+  const sec = Math.max(3, Math.min(120, parseInt(seconds, 10) || LOCK_PREVIEW_SECONDS));
+  if (lockPreviewActive) return { ok: true, already: true, seconds: sec };
+  lockPreviewActive = true;
+  try {
+    overlayWin.setAlwaysOnTop(true, 'screen-saver');
+    overlayWin.setFullScreen(true);
+    overlayWin.focus();
+  } catch (e) { /* 全屏失败时仍在窗口内切换为预览界面 */ }
+  try { overlayWin.webContents.send('lock-preview-state', { active: true, seconds: sec }); } catch (e) {}
+  lockPreviewTimer = setTimeout(() => { lockPreviewTimer = null; stopLockPreview(); }, sec * 1000);
+  logToFile('INFO', '进入锁屏预览（' + sec + ' 秒后自动返回设置页）');
+  return { ok: true, seconds: sec };
+}
+
 // ========== 设置与锁屏预览窗口（--settings / --preview，独立启动） ==========
 function createSettingsWindow() {
   if (overlayWin && !overlayWin.isDestroyed()) { overlayWin.show(); overlayWin.focus(); return; }
@@ -3285,7 +3321,7 @@ function createSettingsWindow() {
     height: 820,
     minWidth: 900,
     minHeight: 620,
-    title: 'FocusLocker · 设置与锁屏预览',
+    title: 'FocusLocker · 设置',
     backgroundColor: '#0b0e17',
     show: false,
     autoHideMenuBar: true,
@@ -3308,18 +3344,21 @@ function createSettingsWindow() {
     win.webContents.send('external-link-blocked', url);
     return { action: 'deny' };
   });
-  // 预览窗口按 Esc 关闭（真实锁屏遮罩不挂此逻辑）
+  // Esc：预览中 → 提前结束预览回到设置页；设置页中 → 关闭窗口（真实锁屏遮罩不挂此逻辑）
   win.webContents.on('before-input-event', (event, input) => {
     if (input.key === 'Escape' && input.type === 'keyDown' && !input.alt && !input.control && !input.shift && !input.meta) {
       event.preventDefault();
+      if (lockPreviewActive) { stopLockPreview(); return; }
       try { win.close(); } catch (e) {}
     }
   });
   win.on('closed', () => {
+    if (lockPreviewTimer) { clearTimeout(lockPreviewTimer); lockPreviewTimer = null; }
+    lockPreviewActive = false;
     if (overlayWin === win) overlayWin = null;
     app.quit();
   });
-  logToFile('INFO', '已打开设置与锁屏预览窗口（不执行真实锁定）');
+  logToFile('INFO', '已打开独立设置页窗口（不执行真实锁定）');
 }
 
 // ========== 清理遮罩 ==========
@@ -3677,9 +3716,11 @@ function notifyDailyTaskBlocking(progress) {
 
 // ========== IPC ==========
 ipcMain.on('close-overlay', () => {
-  // 仅设置与锁屏预览窗口可自行关闭（真实锁屏遮罩受 close 拦截与验证码保护）
+  // 仅设置页/预览窗口可自行关闭（真实锁屏遮罩受 close 拦截与验证码保护）
   if (overlayWin && isSettingsMode) overlayWin.close();
 });
+ipcMain.handle('start-lock-preview', async (event, seconds) => startLockPreview(seconds));
+ipcMain.handle('stop-lock-preview', async () => { stopLockPreview(); return { ok: true }; });
 ipcMain.handle('get-auto-launch-status', async () => autoLaunchEnabled);
 ipcMain.handle('toggle-auto-launch', async () => {
   autoLaunchEnabled = !autoLaunchEnabled;
@@ -3973,14 +4014,53 @@ const SKIP_DIR_NAMES = new Set([
   'node_modules', '.git', '.svn', '.hg', 'dist', 'dist-v2', 'build', 'out',
   '.cache', '__pycache__', '.vscode', '.idea', '.github', 'vendor', 'target'
 ]);
-function scanDirRecursive(dir, rootLabel, out) {
+// 应用内部目录：扩展、用户脚本/样式、待办、日志、安装目录源码等，不属于用户文件库。
+// 即便用户误把安装目录 / 用户数据目录加进 fileViewDirs，扫描结果与文件预览也不允许读到这里。
+const INTERNAL_DIRS = [
+  path.join(dataDir, 'extensions'), path.join(dataDir, 'userstyles'), path.join(dataDir, 'todos'),
+  path.join(dataDir, 'logs'), path.join(dataDir, 'Partitions'),
+  path.join(baseDir, 'extensions'), path.join(baseDir, 'userscripts'), path.join(baseDir, 'main'),
+  path.join(baseDir, 'renderer'), path.join(baseDir, 'assets'), path.join(baseDir, 'Sounds'),
+  path.join(baseDir, 'build'), path.join(baseDir, 'node_modules'), path.join(baseDir, 'website'),
+  path.join(baseDir, 'files'), path.join(baseDir, 'todos')
+].map(p => path.resolve(p).toLowerCase());
+// 文件库根目录（dataDir/files）下可能残留的应用自身数据子目录名：旧版本/解压备份会在 files/ 内
+// 产生 extensions、userstyles、todos、sounds-media 等目录，它们不是用户文档，列表与预览都不应读到。
+const INTERNAL_TOP_NAMES = new Set([
+  'extensions', 'userstyles', 'userscripts', 'todos', 'sounds-media', 'logs',
+  'partitions', 'ext-unpacked', 'custom-sounds-media'
+]);
+function isInternalPath(p) {
+  try {
+    const abs = path.resolve(String(p || '')).toLowerCase();
+    for (const dir of INTERNAL_DIRS) {
+      if (abs === dir || abs.startsWith(dir + path.sep)) return true;
+    }
+    const dd = path.resolve(dataDir).toLowerCase();
+    const bd = path.resolve(baseDir).toLowerCase();
+    const filesDirNorm = path.resolve(ensureFilesDir()).toLowerCase();
+    // 文件库根目录 files 本身允许，但其顶层的应用内部子目录（extensions/userstyles/...）仍要屏蔽
+    if (abs === filesDirNorm) return false;
+    if (abs.startsWith(filesDirNorm + path.sep)) {
+      const first = abs.slice(filesDirNorm.length + 1).split(path.sep)[0];
+      if (INTERNAL_TOP_NAMES.has(first)) return true;
+      return false;
+    }
+    // 用户数据目录 / 安装目录根部：其余内容（配置、扩展、样式、会话等）都不是文件库
+    if (abs === dd || abs.startsWith(dd + path.sep)) return true;
+    if (abs === bd || abs.startsWith(bd + path.sep)) return true;
+    return false;
+  } catch (e) { return true; }
+}
+function scanDirRecursive(dir, rootLabel, rootDir, out) {
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       if (SKIP_DIR_NAMES.has(entry.name)) continue;
-      scanDirRecursive(full, rootLabel, out);
+      if (isInternalPath(full)) continue;
+      scanDirRecursive(full, rootLabel, rootDir, out);
     } else if (entry.isFile()) {
       if (entry.name === UPLOADED_LIST_FILE) continue;
       const ext = path.extname(entry.name).toLowerCase();
@@ -3991,7 +4071,7 @@ function scanDirRecursive(dir, rootLabel, out) {
           path: full,
           name: entry.name,
           root: rootLabel,
-          rel: path.relative(rootLabel, full).split(path.sep).join('/'),
+          rel: path.relative(rootDir, full).split(path.sep).join('/'),
           ext: ext.slice(1),
           size: stats.size,
           mtime: stats.mtimeMs
@@ -4002,7 +4082,8 @@ function scanDirRecursive(dir, rootLabel, out) {
 }
 
 ipcMain.handle('get-file-view-config', async () => {
-  return { filesDir: ensureFilesDir(), dirs: loadFileViewDirs() };
+  // 过滤掉历史配置里误加入的应用内部目录（扩展/用户样式/安装目录等），既不再扫描也不在界面展示
+  return { filesDir: ensureFilesDir(), dirs: loadFileViewDirs().filter(d => !isInternalPath(d)) };
 });
 ipcMain.handle('pick-file-view-dirs', async () => {
   if (!overlayWin || overlayWin.isDestroyed()) return [];
@@ -4011,7 +4092,16 @@ ipcMain.handle('pick-file-view-dirs', async () => {
     properties: ['openDirectory', 'multiSelections']
   });
   if (result.canceled || result.filePaths.length === 0) return loadFileViewDirs();
-  const dirs = [...new Set([...loadFileViewDirs(), ...result.filePaths])];
+  const picked = [];
+  for (const fp of result.filePaths) {
+    const abs = path.resolve(fp);
+    if (isInternalPath(abs)) {
+      logToFile('WARN', '文件库：忽略应用内部目录（扩展/用户样式/用户数据等）', { dir: abs });
+      continue;
+    }
+    picked.push(abs);
+  }
+  const dirs = [...new Set([...loadFileViewDirs().filter(d => !isInternalPath(d)), ...picked])];
   try { saveConfigPatch(app, { fileViewDirs: dirs }); } catch (e) {}
   return dirs;
 });
@@ -4024,10 +4114,14 @@ ipcMain.handle('scan-file-view', async () => {
   const filesDir = ensureFilesDir();
   const roots = [{ dir: filesDir, label: 'files' }];
   for (const d of loadFileViewDirs()) {
-    if (d !== filesDir) roots.push({ dir: d, label: path.basename(d) });
+    const rd = path.resolve(d);
+    if (rd.toLowerCase() === path.resolve(filesDir).toLowerCase()) continue;
+    // 排除扩展/用户样式/用户脚本等应用内部目录（含历史配置里误加进来的）
+    if (isInternalPath(rd)) continue;
+    roots.push({ dir: rd, label: path.basename(rd) });
   }
   const files = [];
-  for (const root of roots) scanDirRecursive(root.dir, root.label, files);
+  for (const root of roots) scanDirRecursive(root.dir, root.label, root.dir, files);
   const uploaded = loadUploadedFiles();
   for (const f of files) f.uploaded = uploaded.has(f.name) && !f.name.startsWith('overlay_');
   files.sort((a, b) => (a.root === b.root ? (a.rel < b.rel ? -1 : 1) : (a.root < b.root ? -1 : 1)));
@@ -4035,7 +4129,16 @@ ipcMain.handle('scan-file-view', async () => {
 });
 ipcMain.handle('read-file-text', async (event, filePath) => {
   try {
-    const result = await parseFile(filePath);
+    const resolved = path.resolve(String(filePath || ''));
+    if (isInternalPath(resolved)) {
+      return { success: false, error: '该路径属于应用内部目录（扩展/用户样式等），不允许通过文件库读取' };
+    }
+    const low = resolved.toLowerCase();
+    const roots = [ensureFilesDir(), ...loadFileViewDirs().filter(d => !isInternalPath(d))]
+      .map(d => path.resolve(d).toLowerCase());
+    const allowed = roots.some(root => low === root || low.startsWith(root + path.sep));
+    if (!allowed) return { success: false, error: '该文件不在文件库允许的目录范围内' };
+    const result = await parseFile(resolved);
     return { success: true, text: result.text || '', fileName: result.fileName, size: result.size };
   } catch (err) {
     return { success: false, error: err.message };
