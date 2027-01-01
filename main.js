@@ -3087,12 +3087,22 @@ function initPhoneLink() {
       try { checkTimeAndToggle(); } catch (e) { /* ignore */ }
     }
     if (cfg.enabled && cfg.host) phoneLink.startPolling(3000);
-    else phoneLink.stopPolling();
+    else {
+      phoneLink.stopPolling();
+      logToFile('INFO', cfg.host ? '手机联动未启用（config.phoneLink.enabled=false），未启动手机状态轮询' : '手机联动未配置手机 IP，未启动轮询');
+    }
     schedulePhoneAutoSync(cfg);
     broadcastPhoneLinkStatus();
   } catch (e) {
     logToFile('WARN', '手机联动初始化失败', e.message);
   }
+}
+
+/** 手机联动是否可用：未填 IP/连接码或未勾选「启用手机联动」时给出明确原因（避免只锁手机却不跟随等半可用状态）。 */
+function phoneLinkNotReadyError() {
+  if (!phoneLink || !phoneLink.cfg.host) return '请先填写手机 IP 与连接码';
+  if (!phoneLink.cfg.enabled) return '手机联动未启用：请在设置页勾选「启用手机联动」并点击「保存配置」后再试';
+  return '';
 }
 
 /** 估算本次电脑锁屏还剩多少分钟（用于通知手机锁定多久），无法确定时兜底 60 分钟避免手机永久锁死。 */
@@ -3253,7 +3263,8 @@ function wallpaperTypeLabel(applied) {
 
 /** 把电脑端锁屏壁纸推送到手机（图片 → type=1 base64 JPEG；渐变 → type=2+预设序号）。 */
 async function pushPcWallpaperInternal() {
-  if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host) return { ok: false, error: '请先启用手机联动并填写手机 IP/连接码' };
+  const notReady = phoneLinkNotReadyError();
+  if (notReady) return { ok: false, error: notReady };
   const meta = loadLockWallpaperMeta();
   let payload = null;
   if (meta.type === 'image' && fs.existsSync(LOCK_WALLPAPER_IMAGE_FILE)) {
@@ -3278,7 +3289,8 @@ async function pushPcWallpaperInternal() {
 
 /** 从手机拉取锁屏壁纸并应用到电脑（手机为默认背景时清空电脑壁纸）。 */
 async function pullPhoneWallpaperInternal() {
-  if (!phoneLink || !phoneLink.cfg.enabled || !phoneLink.cfg.host) return { ok: false, error: '请先启用手机联动并填写手机 IP/连接码' };
+  const notReady = phoneLinkNotReadyError();
+  if (notReady) return { ok: false, error: notReady };
   const r = await phoneLink.fetchWallpaper();
   const j = r && r.json;
   if (!r || !r.ok || !j || j.ok === false) {
@@ -3339,7 +3351,8 @@ function buildPhoneReportSummary(rep, days) {
 
 /** 拉取手机使用报告（days 天）并保存到 dataDir/phone-report-latest.json，返回摘要文本行。 */
 async function pullPhoneReportInternal(days) {
-  if (!phoneLink || !phoneLink.cfg.host) return { ok: false, error: '请先填写手机 IP/连接码' };
+  const notReady = phoneLinkNotReadyError();
+  if (notReady) return { ok: false, error: notReady };
   const d = Math.max(1, Math.min(90, parseInt(days, 10) || 7));
   const r = await phoneLink.fetchReport(d);
   if (!r || !r.ok || !r.json) return { ok: false, error: (r && r.error) || '拉取手机报告失败' };
@@ -5453,7 +5466,7 @@ ipcMain.handle('phone-link:test', async (event, cfg) => {
 ipcMain.handle('phone-link:sync-rules', async () => {
   try {
     if (!phoneLink) return { ok: false, error: '手机联动未初始化' };
-    if (!phoneLink.cfg.enabled || !phoneLink.cfg.host) return { ok: false, error: '请先启用手机联动并填写手机 IP/连接码' };
+    { const notReady = phoneLinkNotReadyError(); if (notReady) return { ok: false, error: notReady }; }
     const rules = pcRangesToPhoneRules(timeRanges);
     if (!rules.length) return { ok: false, error: '电脑端没有有效的锁屏时段可同步' };
     const r = await phoneLink.pushPcRanges(timeRanges);
@@ -5467,7 +5480,7 @@ ipcMain.handle('phone-link:sync-rules', async () => {
 ipcMain.handle('phone-link:pull-rules', async () => {
   try {
     if (!phoneLink) return { ok: false, error: '手机联动未初始化' };
-    if (!phoneLink.cfg.host) return { ok: false, error: '请先填写手机 IP/连接码' };
+    { const notReady = phoneLinkNotReadyError(); if (notReady) return { ok: false, error: notReady }; }
     const r = await phoneLink.pullPhoneRanges();
     if (!r.ok) return { ok: false, error: r.error || '拉取失败', status: r.status };
     if (!r.ranges.length) return { ok: false, error: '手机端没有可同步的每日规则（仅同步「每天生效 + 未指定日期 + 未停用」的规则）' };
@@ -5486,7 +5499,7 @@ ipcMain.handle('phone-link:pull-rules', async () => {
 // 手动远控锁 / 解锁手机（来源记为 remote：计划外远程锁，不会被电脑解锁联动误回收）
 ipcMain.handle('phone-link:lock-phone', async (event, opts) => {
   try {
-    if (!phoneLink || !phoneLink.cfg.host) return { ok: false, error: '请先填写手机 IP/连接码' };
+    { const notReady = phoneLinkNotReadyError(); if (notReady) return { ok: false, error: notReady }; }
     const minutes = Math.max(1, Math.min(1440, parseInt(opts && opts.minutes, 10) || 30));
     const r = await phoneLink.lockPhone({ minutes, mode: 'normal', reason: (opts && opts.reason) || ('电脑端手动锁定 ' + minutes + ' 分钟'), source: 'remote' });
     broadcastPhoneLinkStatus();
@@ -5500,7 +5513,7 @@ ipcMain.handle('phone-link:lock-phone', async (event, opts) => {
 });
 ipcMain.handle('phone-link:unlock-phone', async () => {
   try {
-    if (!phoneLink || !phoneLink.cfg.host) return { ok: false, error: '请先填写手机 IP/连接码' };
+    { const notReady = phoneLinkNotReadyError(); if (notReady) return { ok: false, error: notReady }; }
     const r = await phoneLink.unlockPhone({ onlySource: false });
     broadcastPhoneLinkStatus();
     if (r && r.ok) return { ok: true, message: '已解锁手机' };
@@ -5718,6 +5731,9 @@ ipcMain.handle('save-config-from-edit', async (event, data) => {
           };
         })()
       };
+      if (!phoneLinkNext.enabled && (host || phoneLinkNext.code)) {
+        errors.push('已填写手机 IP/连接码但未勾选「启用手机联动」：请勾选「启用手机联动」后再保存；若要关闭联动请清空手机 IP 与连接码');
+      }
     }
     if (errors.length > 0) return { success: false, errors };
     // ---- 合并现有配置，写回 dataDir/config.json（下次启动生效） ----

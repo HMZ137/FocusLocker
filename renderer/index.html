@@ -6563,9 +6563,9 @@
                 </div>
                 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;width:100%">
                   <label style="display:flex;align-items:center;gap:6px;font-size:12px"><input type="checkbox" id="cfgPhoneEnabled" /> 启用手机联动</label>
-                  <input type="text" id="cfgPhoneHost" placeholder="手机 IP，如 192.168.1.23" autocomplete="off" />
+                  <input type="text" id="cfgPhoneHost" placeholder="手机 IP，如 192.168.1.23" autocomplete="off" oninput="if(this.value.trim()){var c=document.getElementById('cfgPhoneEnabled');if(c)c.checked=true;}" />
                   <input type="text" id="cfgPhonePort" placeholder="端口 18765" inputmode="numeric" autocomplete="off" />
-                  <input type="password" id="cfgPhoneCode" placeholder="手机端连接码" autocomplete="off" />
+                  <input type="password" id="cfgPhoneCode" placeholder="手机端连接码" autocomplete="off" oninput="if(this.value.trim()){var c=document.getElementById('cfgPhoneEnabled');if(c)c.checked=true;}" />
                 </div>
                 <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px">
                   <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="cfgPhoneLockPhone" /> 电脑锁屏时同时锁定手机</label>
@@ -9897,7 +9897,7 @@
           txt += fmtAutoSyncLast(st.autoSyncLast);
           autoEl.textContent = txt;
         }
-        if (!st.enabled) { setPhoneLinkHint('未启用'); return; }
+        if (!st.enabled) { setPhoneLinkHint(st.configured ? '未启用（已填 IP/连接码但未勾选「启用手机联动」并保存）' : '未启用（填写手机 IP/连接码并勾选「启用手机联动」后保存）'); return; }
         if (!st.configured) { setPhoneLinkHint('已启用，待填写手机 IP/连接码'); return; }
         if (st.reachable) {
           const p = st.phone || {};
@@ -10017,7 +10017,9 @@
         const res = await window.utils.testPhoneLink(readPhoneLinkForm());
         if (res && res.ok) {
           const p = res.status || {};
-          setPhoneLinkHint('连接成功：' + ((res.ping && res.ping.device) || '安卓设备') + ' · 手机' + (p.locked ? '锁定中' : '未锁定') + '（记得保存配置以启用联动）');
+          const cb = document.getElementById('cfgPhoneEnabled');
+          if (cb && !cb.checked) cb.checked = true;
+          setPhoneLinkHint('连接成功：' + ((res.ping && res.ping.device) || '安卓设备') + ' · 手机' + (p.locked ? '锁定中' : '未锁定') + '（已勾选「启用手机联动」，记得点「保存配置」生效）');
         } else {
           setPhoneLinkHint('测试失败：' + ((res && res.error) || '未知错误'));
         }
